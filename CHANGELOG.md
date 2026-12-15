@@ -1,8 +1,17 @@
+## [0.1.25] - 2026-12-15
+
+### 🐛 Bug Fixes
+
+- [**breaking**] Prevent journal read crashes and isolate live replay failures
 ## [0.1.24] - 2026-11-30
 
 ### 🐛 Bug Fixes
 
 - [**breaking**] Harden journal processing
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* 0.1.24
 ## [0.1.23] - 2026-09-08
 
 ### 🐛 Bug Fixes
