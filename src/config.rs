@@ -4,10 +4,11 @@ use std::time::Duration;
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MmapPolicy {
-    /// Use mmap for stable journal files when the `mmap` feature is enabled.
+    /// Map immutable files when the `mmap` feature is enabled.
     ///
-    /// Online files are still read through file I/O unless
-    /// [`JournalConfig::allow_mmap_online`] is also enabled.
+    /// Currently this requires Linux file seals against writes and truncation.
+    /// Ordinary files use positional reads, even if the journal header says archived.
+    /// Online files additionally require [`JournalConfig::allow_mmap_online`].
     Auto,
 
     /// Never mmap journal files.
@@ -83,7 +84,7 @@ pub struct JournalConfig {
 
     /// Runtime mmap policy.
     ///
-    /// [`MmapPolicy::Never`] forces bounded file I/O even when the `mmap` feature is enabled.
+    /// Defaults to [`MmapPolicy::Never`] even when the `mmap` feature is enabled.
     pub mmap_policy: MmapPolicy,
 
     /// Maximum number of steps when traversing any `next_*` chain.
@@ -97,11 +98,9 @@ pub struct JournalConfig {
     /// this limit.
     pub max_query_terms: usize,
 
-    /// Whether to allow mmap for `STATE_ONLINE` journal files that may still be written.
+    /// Allow [`MmapPolicy::Auto`] to map immutable snapshots marked `STATE_ONLINE`.
     ///
-    /// The default is `false` because concurrently modified files are safer to read through
-    /// explicit file I/O. Offline and archived files may still use mmap when the `mmap` feature is
-    /// enabled, unless [`JournalConfig::mmap_policy`] is [`MmapPolicy::Never`].
+    /// This defaults to `false` and never permits mapping a mutable file.
     pub allow_mmap_online: bool,
 
     /// Whether to include `*.journal~` temporary or incomplete files during discovery.
@@ -117,9 +116,8 @@ pub struct JournalConfig {
 
     /// Maximum queued live entries per subscription.
     ///
-    /// Live subscriptions use bounded queues. This prevents slow consumers from growing memory
-    /// without limit. Zero and capacities whose queued values cannot fit a representable
-    /// allocation are rejected. This does not guarantee that enough memory is available.
+    /// Must be between 1 and [`Self::MAX_LIVE_CHANNEL_CAPACITY`] inclusive.
+    /// Each subscription allocates its bounded queue at registration.
     pub live_channel_capacity: usize,
 
     /// Maximum entries in a live-read or historical-replay delivery batch.
@@ -135,12 +133,17 @@ pub struct JournalConfig {
     /// `None` means the replay has no total entry cap, but work is still batched by
     /// [`JournalConfig::max_live_batch_entries`] and delivered through bounded subscription queues.
     ///
-    /// Set this to `Some(n)` to fail with [`crate::SdJournalError::LimitExceeded`] after `n`
-    /// matching replay entries for a subscription.
+    /// If more than `n` entries match, `Some(n)` delivers [`crate::SdJournalError::LimitExceeded`]
+    /// after the first `n` entries and closes only the affected subscription.
     pub max_live_replay_entries: Option<usize>,
 
     /// Behavior when a subscription queue is full.
     pub live_queue_full_policy: LiveQueueFullPolicy,
+}
+
+impl JournalConfig {
+    /// Upper bound on the number of slots allocated per live subscription.
+    pub const MAX_LIVE_CHANNEL_CAPACITY: usize = 65_536;
 }
 
 impl Default for JournalConfig {
@@ -152,7 +155,7 @@ impl Default for JournalConfig {
             max_fields_per_entry: 256,
             max_journal_files: 1024,
             max_open_files: 64,
-            mmap_policy: MmapPolicy::Auto,
+            mmap_policy: MmapPolicy::Never,
             max_object_chain_steps: 1_000_000,
             max_query_terms: 64,
             allow_mmap_online: false,
@@ -180,7 +183,7 @@ mod tests {
         assert_eq!(cfg.max_fields_per_entry, 256);
         assert_eq!(cfg.max_journal_files, 1024);
         assert_eq!(cfg.max_open_files, 64);
-        assert_eq!(cfg.mmap_policy, MmapPolicy::Auto);
+        assert_eq!(cfg.mmap_policy, MmapPolicy::Never);
         assert_eq!(cfg.max_object_chain_steps, 1_000_000);
         assert_eq!(cfg.max_query_terms, 64);
         assert!(!cfg.allow_mmap_online);

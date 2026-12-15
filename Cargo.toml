@@ -13,6 +13,7 @@ categories = ["os::unix-apis", "parsing", "filesystem"]
 include = [
     "/src/**",
     "/examples/**",
+    "/benches/**",
     "/tests/**",
     "/CHANGELOG.md",
     "/README.md",
@@ -20,7 +21,7 @@ include = [
 
 [features]
 default = ["mmap", "lz4", "zstd"]
-mmap = ["dep:memmap2"]
+mmap = ["dep:memmap2", "rustix/std"]
 lz4 = ["dep:lz4_flex"]
 zstd = ["dep:ruzstd"]
 xz = ["dep:xz4rust"]
@@ -29,37 +30,34 @@ tokio = ["dep:tokio"]
 verify-seal = ["dep:hmac", "dep:sha2", "dep:num-bigint", "dep:num-traits"]
 
 [dependencies]
-# Core parsing and hashing support.
 memmap2 = { version = "0.9.12", default-features = false, optional = true }
-siphasher = { version = "1.0.4", default-features = false, features = ["std"] }
+siphasher = { version = "1.0.5", default-features = false, features = ["std"] }
 
-# Optional compression backends for journal DATA payloads.
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-decode"], optional = true }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"], optional = true }
 xz4rust = { version = "0.2.3", default-features = false, features = ["std", "bcj", "crc64", "delta", "sha256", "no_unsafe"], optional = true }
 
-# Optional runtime integrations.
-tokio = { version = "1.54.1", default-features = false, features = ["sync"], optional = true }
-tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }
+tokio = { version = "1.54.2", default-features = false, features = ["sync"], optional = true }
+tracing = { version = "0.1.45", default-features = false, features = ["std"], optional = true }
 
-# Optional FSS verification dependencies.
 hmac = { version = "0.13.0", default-features = false, optional = true }
 num-bigint = { version = "0.5.1", default-features = false, features = ["std"], optional = true }
 num-traits = { version = "0.2.19", default-features = false, features = ["std"], optional = true }
-sha2 = { version = "0.11.2", default-features = false, optional = true }
+sha2 = { version = "0.11.3", default-features = false, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Linux-only live tailing and polling support.
 rustix = { version = "1.1.6", default-features = false, features = ["event", "fs"] }
 
 [dev-dependencies]
-# Test utilities for golden and fixture assertions.
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support", "plotters", "rayon"] }
-serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 tempfile = { version = "3.27.0", default-features = false }
 
 [lints.cargo]
 unused_dependencies = "deny"
+
+[profile.test.package.num-bigint]
+opt-level = 1
 
 [[bench]]
 name = "follow_perf"
@@ -85,4 +83,7 @@ tag-prefix = ""
 tag-name = "{{version}}"
 tag-message = "chore(release): {{version}}"
 pre-release-commit-message = "chore(release): {{version}}"
-pre-release-hook = ["git", "cliff", "--output", "CHANGELOG.md", "--tag", "{{version}}"]
+pre-release-hook = ["sh", "-ec", """
+cargo update --manifest-path fuzz/Cargo.toml --package sdjournal
+git cliff --output CHANGELOG.md --tag {{version}}
+"""]

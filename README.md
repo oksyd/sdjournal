@@ -3,7 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/sdjournal.svg)](https://crates.io/crates/sdjournal)
 [![docs.rs](https://img.shields.io/docsrs/sdjournal)](https://docs.rs/sdjournal)
 [![CI](https://github.com/oksyd/sdjournal/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/oksyd/sdjournal/actions/workflows/ci.yml)
-[![MSRV](https://img.shields.io/badge/rust-1.100.0%2B-blue.svg)](Cargo.toml)
+[![MSRV](https://img.shields.io/badge/rust-1.100.1%2B-blue.svg)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/license/mit/)
 
 A pure Rust library for reading and querying systemd journal files. Reads `*.journal`
@@ -52,7 +52,7 @@ and [Tokio example](examples/follow_tokio.rs) for more usage patterns.
 
 ## Compatibility
 
-Requires **Rust 1.100.0 or later**. Linux supports standard system journal discovery
+Requires **Rust 1.100.1 or later**. Linux supports standard system journal discovery
 and inotify-backed live watching. Other Unix hosts and Windows can read exported
 journal files with `Journal::open_dir()` or `Journal::open_dirs()`.
 
@@ -60,7 +60,7 @@ journal files with `Journal::open_dir()` or `Journal::open_dirs()`.
 
 | Feature | Default | Purpose |
 | --- | --- | --- |
-| `mmap` | Yes | Memory-mapped reads for eligible journal files |
+| `mmap` | Yes | Opt-in mapping of immutable Linux files with write and shrink seals |
 | `lz4` | Yes | LZ4 decompression |
 | `zstd` | Yes | Zstandard decompression |
 | `xz` | No | XZ decompression |

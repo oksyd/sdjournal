@@ -717,6 +717,68 @@ fn query_order_time_bounds_and_cursor_survive_realtime_rollback() {
 }
 
 #[test]
+fn overlapping_index_branches_decode_once_and_skip_payloads_outside_time_bounds() {
+    let layout = SyntheticJournalFile::new(&["alpha.service", "alpha.service"]);
+    let path = layout.root().join("synthetic.journal");
+    let mut bytes = fs::read(&path).unwrap();
+    let array = read_u64(&bytes, 176) as usize;
+    let first = read_u64(&bytes, array + 24) as usize;
+    let second = read_u64(&bytes, array + 32) as usize;
+    let since = read_u64(&bytes, second + 24);
+    // Both postings are valid, but the first ENTRY's last item cannot be decoded.
+    let size = read_u64(&bytes, first + 8) as usize;
+    write_u64(&mut bytes, first + size - 16, 0);
+    fs::write(&path, bytes).unwrap();
+    mark_journal_offline(&path);
+    let journal = Journal::open_dir(layout.root()).unwrap();
+    for reverse in [false, true] {
+        let mut query = journal.query();
+        query
+            .or_group(|g| {
+                g.match_exact("_SYSTEMD_UNIT", b"alpha.service");
+            })
+            .or_group(|g| {
+                g.match_exact("SYSLOG_IDENTIFIER", b"synthetic-7");
+            })
+            .reverse(reverse);
+        let results: Vec<_> = query.iter().unwrap().collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results.iter().filter(|item| item.is_err()).count(), 1);
+        let bounded = query.since_realtime(since).collect_owned().unwrap();
+        assert_eq!(bounded.len(), 1);
+        assert_eq!(bounded[0].seqnum(), 2);
+    }
+}
+
+#[test]
+fn a_misdirected_posting_does_not_hide_a_valid_match_from_another_branch() {
+    let layout = SyntheticJournalFile::new(&["alpha.service", "beta.service"]);
+    let path = layout.root().join("synthetic.journal");
+    redirect_data_index_entry(&path, b"_SYSTEMD_UNIT=alpha.service", 1);
+    mark_journal_offline(&path);
+    let journal = Journal::open_dir(layout.root()).unwrap();
+    for reverse in [false, true] {
+        let mut query = journal.query();
+        query
+            .or_group(|g| {
+                g.match_exact("_SYSTEMD_UNIT", b"alpha.service");
+            })
+            .or_group(|g| {
+                g.match_exact("_SYSTEMD_UNIT", b"beta.service");
+            })
+            .reverse(reverse)
+            .limit(1);
+        let mut iter = query.iter().unwrap();
+        assert!(matches!(
+            iter.next(),
+            Some(Err(SdJournalError::Corrupt { .. }))
+        ));
+        assert_eq!(iter.next().unwrap().unwrap().seqnum(), 2);
+        assert!(iter.next().is_none());
+    }
+}
+
+#[test]
 fn indexed_candidates_are_verified_against_entry_payloads() {
     let layout = SyntheticJournalFile::new(&["alpha.service", "beta.service", "alpha.service"]);
     let path = layout.root().join("synthetic.journal");

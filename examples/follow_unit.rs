@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     filter.match_unit(&unit);
 
     let subscription = live.subscribe(filter)?;
-    let engine = thread::spawn(move || live.run());
+    let engine = thread::Builder::new().spawn(move || live.run())?;
     let consumed = (|| -> Result<(), Box<dyn Error>> {
         for _ in 0..max_items {
             let entry = subscription.recv()??;

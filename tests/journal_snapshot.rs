@@ -83,3 +83,31 @@ fn existing_snapshots_do_not_parse_a_writers_new_uncommitted_tail() {
         assert_eq!(entries.len(), 2, "max_open_files={max_open_files}");
     }
 }
+
+#[test]
+fn truncating_a_mutable_snapshot_returns_an_error_for_every_journal_state() {
+    for state in [0, 1, 2] {
+        for mmap_policy in [JournalConfig::default().mmap_policy, MmapPolicy::Auto] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("mutable.journal");
+            write_synthetic_journal_file(&path, &["first.service"], 7);
+            let mut writer = OpenOptions::new().write(true).open(&path).unwrap();
+            writer.seek(SeekFrom::Start(16)).unwrap();
+            writer.write_all(&[state]).unwrap();
+            let journal = Journal::open_dir_with_config(
+                root.path(),
+                JournalConfig {
+                    mmap_policy,
+                    allow_mmap_online: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            writer.set_len(0).unwrap();
+            assert!(matches!(
+                journal.query().collect_owned(),
+                Err(sdjournal::SdJournalError::Transient { .. })
+            ));
+        }
+    }
+}

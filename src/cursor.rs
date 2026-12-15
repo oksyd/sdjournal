@@ -71,6 +71,28 @@ pub(crate) fn compare_entry_keys(left: &SdJournalEntryKey, right: &SdJournalEntr
         .then_with(|| left.xor_hash.cmp(&right.xor_hash))
 }
 
+// Preserve source order on ties. The conditional comparison requires a left-to-right
+// reduction across files, including when querying in reverse.
+pub(crate) fn select_entry_source<T>(
+    candidates: impl Iterator<Item = (T, SdJournalEntryKey)>,
+    reverse: bool,
+) -> Option<T> {
+    let preferred = if reverse {
+        Ordering::Greater
+    } else {
+        Ordering::Less
+    };
+    candidates
+        .reduce(|best, candidate| {
+            if compare_entry_keys(&candidate.1, &best.1) == preferred {
+                candidate
+            } else {
+                best
+            }
+        })
+        .map(|(source, _)| source)
+}
+
 pub(crate) fn same_entry(left: &SdJournalEntryKey, right: &SdJournalEntryKey) -> bool {
     left.seqnum_id == right.seqnum_id
         && left.seqnum == right.seqnum

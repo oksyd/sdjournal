@@ -27,12 +27,12 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         subscriptions.push((unit.clone(), subscription));
     }
 
-    let engine = thread::spawn(move || live.run());
+    let engine = thread::Builder::new().spawn(move || live.run())?;
 
     let workers: Vec<_> = subscriptions
         .into_iter()
         .map(|(unit, subscription)| {
-            thread::spawn(move || -> Result<(), Box<dyn Error + Send + Sync>> {
+            thread::Builder::new().spawn(move || -> Result<(), Box<dyn Error + Send + Sync>> {
                 for _ in 0..args.count {
                     let entry = subscription.recv_timeout(Duration::from_secs(30))??;
                     let message = entry
@@ -51,12 +51,15 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .collect();
 
     // Join every worker before propagating any failure so all subscriptions are released.
-    let outcomes: Vec<_> = workers.into_iter().map(|worker| worker.join()).collect();
+    let outcomes: Vec<_> = workers
+        .into_iter()
+        .map(|worker| worker.map(|worker| worker.join()))
+        .collect();
     engine
         .join()
         .map_err(|_| IoError::other("live engine thread panicked"))??;
     for outcome in outcomes {
-        outcome.map_err(|_| IoError::other("subscription worker panicked"))??;
+        outcome?.map_err(|_| IoError::other("subscription worker panicked"))??;
     }
 
     Ok(())

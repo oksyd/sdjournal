@@ -882,10 +882,15 @@ fn one_missing_root_keeps_its_checkpoint_while_another_root_remains_healthy() {
 }
 
 #[test]
-fn live_rejects_a_channel_capacity_that_cannot_be_represented_in_memory() {
+fn live_rejects_oversized_channels_before_subscription() {
     let layout = SyntheticJournalFile::new(&["alpha.service"]);
     let item_size = std::mem::size_of::<sdjournal::Result<sdjournal::LiveEntry>>();
-    for capacity in [isize::MAX as usize / item_size + 1, usize::MAX] {
+    for capacity in [
+        JournalConfig::MAX_LIVE_CHANNEL_CAPACITY + 1,
+        isize::MAX as usize / item_size,
+        isize::MAX as usize / item_size + 1,
+        usize::MAX,
+    ] {
         let result = LiveJournal::open_dir_with_config(
             layout.root(),
             JournalConfig {
@@ -898,6 +903,17 @@ fn live_rejects_a_channel_capacity_that_cannot_be_represented_in_memory() {
             Err(sdjournal::SdJournalError::InvalidQuery { .. })
         ));
     }
+}
+
+#[test]
+fn maximum_supported_channel_capacity_can_subscribe() {
+    let layout = SyntheticJournalFile::new(&["alpha.service"]);
+    let config = JournalConfig {
+        live_channel_capacity: JournalConfig::MAX_LIVE_CHANNEL_CAPACITY,
+        ..live_test_config()
+    };
+    let mut live = LiveJournal::open_dir_with_config(layout.root(), config).unwrap();
+    let _subscription = live.subscribe(live.filter()).unwrap();
 }
 
 #[test]
@@ -1372,6 +1388,98 @@ fn replay_continues_when_the_previous_batch_cursor_file_is_removed() {
 }
 
 #[test]
+fn replay_retries_a_missing_file_without_skipping_or_repeating_the_checkpoint() {
+    for after_first_batch in [false, true] {
+        let layout = SyntheticJournalFile::new(&["a.service", "b.service", "c.service"]);
+        let path = layout.root().join("synthetic.journal");
+        let parked = path.with_extension("tmp");
+        let config = live_test_config_with_live_limits(4, 1, LiveQueueFullPolicy::Block);
+        let mut live = LiveJournal::open_dir_with_config(layout.root(), config).unwrap();
+        let mut options = SubscriptionOptions::new(live.filter());
+        options.since_realtime(0);
+        let replay = live.subscribe_with_options(options).unwrap();
+        let mut messages = Vec::new();
+        if after_first_batch {
+            assert_eq!(live.poll_once().unwrap(), 1);
+            drain_ready_messages(&replay, &mut messages);
+        }
+
+        fs::rename(&path, &parked).unwrap();
+        assert_eq!(live.poll_once().unwrap(), 0);
+        assert_subscription_empty(&replay);
+        fs::rename(&parked, &path).unwrap();
+        layout.rewrite(&["a.service", "b.service", "c.service", "d.service"]);
+        for _ in 0..10 {
+            live.poll_once().unwrap();
+            drain_ready_messages(&replay, &mut messages);
+            if messages.len() >= 4 {
+                break;
+            }
+        }
+        assert_eq!(
+            messages,
+            [
+                synthetic_message(7, 0, "a.service"),
+                synthetic_message(7, 1, "b.service"),
+                synthetic_message(7, 2, "c.service"),
+                synthetic_message(7, 3, "d.service"),
+            ]
+        );
+        assert_eq!(live.poll_once().unwrap(), 0);
+        assert_subscription_empty(&replay);
+    }
+}
+
+#[test]
+fn a_failed_retry_delivers_the_buffered_prefix_before_closing() {
+    let layout = SyntheticJournalFile::new(&["a.service", "b.service", "c.service"]);
+    let config = live_test_config_with_live_limits(1, 1, LiveQueueFullPolicy::Block);
+    let mut live = LiveJournal::open_dir_with_config(layout.root(), config).unwrap();
+    let mut options = SubscriptionOptions::new(live.filter());
+    options.since_realtime(0);
+    let replay = live.subscribe_with_options(options).unwrap();
+    assert_eq!(live.poll_once().unwrap(), 1);
+    assert_eq!(recv_ready(&replay).seqnum(), 1);
+
+    // Entry two has been decoded as lookahead. Only the third still needs a disk read.
+    fs::remove_file(layout.root().join("synthetic.journal")).unwrap();
+    assert_eq!(live.poll_once().unwrap(), 0);
+    assert_eq!(live.poll_once().unwrap(), 1);
+    assert_eq!(recv_ready(&replay).seqnum(), 2);
+    assert_eq!(live.poll_once().unwrap(), 1);
+    assert!(matches!(
+        replay.try_recv(),
+        Ok(Err(sdjournal::SdJournalError::Io { .. }))
+    ));
+    assert!(matches!(replay.try_recv(), Err(TryRecvError::Disconnected)));
+}
+
+#[test]
+fn persistent_replay_io_failure_is_reported_only_to_the_affected_subscription() {
+    let layout = SyntheticJournalFile::new(&["a.service"]);
+    let mut live = LiveJournal::open_dir_with_config(layout.root(), live_test_config()).unwrap();
+    let mut options = SubscriptionOptions::new(live.filter());
+    options.since_realtime(0);
+    let replay = live.subscribe_with_options(options).unwrap();
+    let healthy = subscribe_unit(&mut live, "b.service");
+    fs::remove_file(layout.root().join("synthetic.journal")).unwrap();
+    assert_eq!(live.poll_once().unwrap(), 0);
+    assert_eq!(live.poll_once().unwrap(), 1);
+    assert!(matches!(
+        replay.try_recv(),
+        Ok(Err(sdjournal::SdJournalError::Io { .. }))
+    ));
+    assert!(matches!(replay.try_recv(), Err(TryRecvError::Disconnected)));
+    layout.rewrite(&["b.service"]);
+    assert_eq!(poll_until_delivered(&mut live, 1), 1);
+    assert_entry(
+        &recv_ready(&healthy),
+        "b.service",
+        &synthetic_message(7, 0, "b.service"),
+    );
+}
+
+#[test]
 fn replay_retains_collected_entries_when_a_later_entry_returns_a_hard_error() {
     let layout = SyntheticJournalFile::new(&["alpha.service"]);
     let middle = layout.root().join("middle.journal");
@@ -1395,12 +1503,13 @@ fn replay_retains_collected_entries_when_a_later_entry_returns_a_hard_error() {
         .subscribe_with_options(options)
         .expect("subscribe replay");
 
+    assert_eq!(live.poll_once().unwrap(), 1);
     assert!(matches!(
-        live.poll_once(),
-        Err(sdjournal::SdJournalError::LimitExceeded {
+        alpha.try_recv(),
+        Ok(Err(sdjournal::SdJournalError::LimitExceeded {
             kind: sdjournal::LimitKind::FieldsPerEntry,
             limit: 5,
-        })
+        }))
     ));
     assert_subscription_empty(&alpha);
     fs::remove_file(layout.root().join("synthetic.journal"))
@@ -1729,67 +1838,77 @@ fn live_replay_configured_total_entry_cap_returns_limit_error() {
         &synthetic_message(7, 0, "alpha.service"),
     );
 
-    match live.poll_once() {
-        Err(sdjournal::SdJournalError::LimitExceeded {
+    assert_eq!(live.poll_once().unwrap(), 1);
+    assert_replay_limit_and_close(&alpha);
+}
+
+fn assert_replay_limit_and_close(replay: &LiveSubscription) {
+    assert!(matches!(
+        replay.try_recv(),
+        Ok(Err(sdjournal::SdJournalError::LimitExceeded {
             kind: sdjournal::LimitKind::LiveReplayEntries,
-            limit,
-        }) => assert_eq!(limit, 1),
-        Ok(value) => panic!("expected replay limit error, got Ok({value})"),
-        Err(err) => panic!("expected replay limit error, got {err}"),
-    }
+            limit: 1,
+        }))
+    ));
+    assert!(matches!(replay.try_recv(), Err(TryRecvError::Disconnected)));
 }
 
 #[test]
-fn replay_limit_errors_do_not_starve_healthy_live_subscriptions() {
+fn a_pending_replay_limit_error_does_not_block_healthy_subscriptions() {
     let layout = SyntheticJournalFile::new(&["alpha.service", "alpha.service"]);
-    let mut config = live_test_config_with_live_limits(4, 1, LiveQueueFullPolicy::Block);
+    let mut config = live_test_config_with_live_limits(1, 1, LiveQueueFullPolicy::Block);
     config.max_live_replay_entries = Some(1);
     let mut live = LiveJournal::open_dir_with_config(layout.root(), config).unwrap();
-    let mut filter = live.filter();
-    filter.match_unit("alpha.service");
-    let mut options = SubscriptionOptions::new(filter);
+    let mut options = SubscriptionOptions::new(live.filter());
     options.since_realtime(0);
     let replay = live.subscribe_with_options(options).unwrap();
     let healthy = subscribe_unit(&mut live, "beta.service");
 
     assert_eq!(live.poll_once().unwrap(), 1);
-    recv_ready(&replay);
+    // The replay channel is full. Defer its error and continue processing live appends.
+    assert_eq!(live.poll_once().unwrap(), 0);
     layout.rewrite(&["alpha.service", "alpha.service", "beta.service"]);
-    assert_eq!(live.poll_once().unwrap(), 1);
+    assert_eq!(poll_until_delivered(&mut live, 1), 1);
     recv_ready(&healthy);
+    recv_ready(&replay);
+    assert_eq!(live.poll_once().unwrap(), 1);
+    assert_replay_limit_and_close(&replay);
+}
+
+#[test]
+fn replay_limit_does_not_terminate_the_shared_run_loop() {
+    let layout = SyntheticJournalFile::new(&["alpha.service", "alpha.service"]);
+    let mut config = live_test_config_with_live_limits(4, 1, LiveQueueFullPolicy::Block);
+    config.max_live_replay_entries = Some(1);
+    let mut live = LiveJournal::open_dir_with_config(layout.root(), config).unwrap();
+    let mut options = SubscriptionOptions::new(live.filter());
+    options.since_realtime(0);
+    let replay = live.subscribe_with_options(options).unwrap();
+    let healthy = subscribe_unit(&mut live, "beta.service");
+    let engine = thread::spawn(move || live.run());
+    let timeout = Duration::from_secs(3);
+    replay.recv_timeout(timeout).unwrap().unwrap();
     assert!(matches!(
-        live.poll_once(),
-        Err(sdjournal::SdJournalError::LimitExceeded {
+        replay.recv_timeout(timeout),
+        Ok(Err(sdjournal::SdJournalError::LimitExceeded {
             kind: sdjournal::LimitKind::LiveReplayEntries,
-            ..
-        })
+            limit: 1,
+        }))
+    ));
+    assert!(matches!(
+        replay.recv_timeout(timeout),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
     ));
 
-    layout.rewrite(&[
-        "alpha.service",
-        "alpha.service",
+    layout.rewrite(&["alpha.service", "alpha.service", "beta.service"]);
+    let entry = healthy.recv_timeout(timeout).unwrap().unwrap();
+    assert_entry(
+        &entry,
         "beta.service",
-        "beta.service",
-    ]);
-    for _ in 0..4 {
-        match live.poll_once() {
-            Ok(_) => {}
-            Err(sdjournal::SdJournalError::LimitExceeded {
-                kind: sdjournal::LimitKind::LiveReplayEntries,
-                ..
-            }) => {}
-            Err(error) => panic!("unexpected live error: {error}"),
-        }
-        if let Ok(entry) = healthy.try_recv() {
-            assert_entry(
-                &entry.unwrap(),
-                "beta.service",
-                &synthetic_message(7, 3, "beta.service"),
-            );
-            return;
-        }
-    }
-    panic!("a failed replay must not keep priority over ready live entries");
+        &synthetic_message(7, 2, "beta.service"),
+    );
+    drop(healthy);
+    engine.join().unwrap().unwrap();
 }
 
 #[test]

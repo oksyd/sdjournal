@@ -11,7 +11,7 @@ use crate::format::{HEADER_SIZE_MIN, Header, ObjectHeader, STATE_ARCHIVED};
 #[cfg(feature = "mmap")]
 use crate::format::{STATE_OFFLINE, STATE_ONLINE};
 use crate::reader::{ByteBuf, FileAccess, open_readonly, read_file_at};
-use crate::util::checked_add_u64;
+use crate::util::{checked_add_u64, checked_byte_len};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
@@ -19,6 +19,7 @@ use std::time::SystemTime;
 #[cfg(feature = "tracing")]
 use tracing::debug;
 
+pub(crate) use self::entries::ParsedEntryHeader;
 pub(crate) use self::iter::{DataEntryOffsetIter, FileEntryIter};
 pub(crate) use crate::cursor::SdJournalEntryKey as EntryMeta;
 
@@ -27,7 +28,7 @@ pub(crate) struct JournalFile {
     inner: Arc<JournalFileInner>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LiveFileState {
     pub(crate) used_size: u64,
     pub(crate) file_len: u64,
@@ -88,15 +89,18 @@ impl JournalFile {
     ) -> Result<Self> {
         let file = open_readonly(&path)?;
 
+        // Check seals before measuring the file. Once installed they cannot be removed.
+        #[cfg(feature = "mmap")]
+        let can_map =
+            !reopen_each_read && config.mmap_policy == MmapPolicy::Auto && is_immutable(&file);
+
         let opening_metadata = file
             .metadata()
             .map_err(|e| SdJournalError::io("metadata", Some(path.clone()), e))?;
         let file_len = opening_metadata.len();
         let modified_at_open = opening_metadata.modified().ok();
 
-        let header_len = usize::try_from(file_len)
-            .unwrap_or(usize::MAX)
-            .min(HEADER_SIZE_MIN as usize);
+        let header_len = file_len.min(HEADER_SIZE_MIN) as usize;
         let header_buf = read_file_at(&file, &path, 0, header_len)?;
         let header = Header::parse(header_buf.as_slice(), &path)?;
         let arena_end = checked_add_u64(
@@ -180,30 +184,23 @@ impl JournalFile {
         } else {
             #[cfg(feature = "mmap")]
             {
-                let use_mmap = match config.mmap_policy {
-                    MmapPolicy::Never => false,
-                    MmapPolicy::Auto => match header.state {
-                        STATE_ONLINE => config.allow_mmap_online,
-                        STATE_OFFLINE | STATE_ARCHIVED => true,
-                        _ => false,
-                    },
-                };
-
-                if use_mmap {
+                let eligible = matches!(header.state, STATE_OFFLINE | STATE_ARCHIVED)
+                    || (header.state == STATE_ONLINE && config.allow_mmap_online);
+                if can_map && eligible {
                     let mmap_len =
-                        usize::try_from(used_size).map_err(|_| SdJournalError::Unsupported {
+                        isize::try_from(used_size).map_err(|_| SdJournalError::Unsupported {
                             reason: format!(
                                 "journal snapshot is too large to mmap: {used_size} bytes"
                             ),
                         })?;
-                    // SAFETY: Mapping a file is inherently `unsafe` because the file may change on disk.
-                    // We reduce risk by:
-                    // - validating `used_size <= file_len` before mapping;
-                    // - mapping only the committed prefix, not preallocated/uncommitted space;
-                    // - defaulting to mmap only for STATE_OFFLINE/STATE_ARCHIVED files unless explicitly enabled;
-                    // - performing bounds checks on every read.
-                    let mmap = unsafe { memmap2::MmapOptions::new().len(mmap_len).map(&file) }
-                        .map_err(|e| SdJournalError::io("mmap", Some(path.clone()), e))?;
+                    // SAFETY: The seals cannot be removed. They prevent writes and truncation
+                    // for the lifetime of every view, and the sealed file covers this prefix.
+                    let mmap = unsafe {
+                        memmap2::MmapOptions::new()
+                            .len(mmap_len as usize)
+                            .map(&file)
+                    }
+                    .map_err(|e| SdJournalError::io("mmap", Some(path.clone()), e))?;
                     FileAccess::Mmap(Arc::new(mmap))
                 } else {
                     FileAccess::File(file)
@@ -292,7 +289,7 @@ impl JournalFile {
     }
 
     pub(crate) fn read_bytes(&self, offset: u64, len: usize) -> Result<ByteBuf> {
-        let end = checked_add_u64(offset, u64::try_from(len).unwrap_or(u64::MAX), "read range")?;
+        let end = checked_add_u64(offset, len as u64, "read range")?;
         if end > self.inner.used_size {
             return Err(SdJournalError::Corrupt {
                 path: Some(self.inner.path.clone()),
@@ -306,13 +303,12 @@ impl JournalFile {
 
     pub(crate) fn read_object(&self, offset: u64, size: u64) -> Result<ByteBuf> {
         self.validate_object_offset(offset)?;
-        let max = usize::try_from(self.inner.config.max_object_size_bytes).unwrap_or(usize::MAX);
-        let size_usize = usize::try_from(size).map_err(|_| SdJournalError::LimitExceeded {
-            kind: LimitKind::ObjectSizeBytes,
-            limit: self.inner.config.max_object_size_bytes,
-        })?;
-        crate::util::ensure_limit_usize(LimitKind::ObjectSizeBytes, max, size_usize)?;
-        self.read_bytes(offset, size_usize)
+        let len = checked_byte_len(
+            LimitKind::ObjectSizeBytes,
+            self.inner.config.max_object_size_bytes,
+            size,
+        )?;
+        self.read_bytes(offset, len)
     }
 
     pub(crate) fn validate_object_offset(&self, offset: u64) -> Result<()> {
@@ -373,17 +369,49 @@ impl JournalFile {
     }
 }
 
-#[cfg(all(test, feature = "mmap"))]
+#[cfg(feature = "mmap")]
+fn is_immutable(file: &std::fs::File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{SealFlags, fcntl_get_seals};
+        fcntl_get_seals(file)
+            .is_ok_and(|seals| seals.contains(SealFlags::WRITE | SealFlags::SHRINK))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        false
+    }
+}
+
+#[cfg(all(test, feature = "mmap", target_os = "linux"))]
 mod tests {
     use super::*;
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn mmap_requires_both_write_and_shrink_seals() {
+        for first in [SealFlags::WRITE, SealFlags::SHRINK] {
+            let file =
+                std::fs::File::from(memfd_create("journal", MemfdFlags::ALLOW_SEALING).unwrap());
+            fcntl_add_seals(&file, first).unwrap();
+            assert!(!is_immutable(&file));
+            fcntl_add_seals(&file, SealFlags::WRITE | SealFlags::SHRINK).unwrap();
+            assert!(is_immutable(&file));
+        }
+    }
 
     #[test]
     fn mmap_only_maps_the_committed_snapshot_prefix() {
         const ALLOCATED_SIZE: u64 = 1024 * 1024;
         for state in [STATE_OFFLINE, STATE_ONLINE, STATE_ARCHIVED] {
             for has_objects in [false, true] {
-                let root = tempfile::tempdir().unwrap();
-                let path = root.path().join("preallocated.journal");
+                let mut backing = std::fs::File::from(
+                    memfd_create("preallocated.journal", MemfdFlags::ALLOW_SEALING).unwrap(),
+                );
+                let path = PathBuf::from(format!("/proc/self/fd/{}", backing.as_raw_fd()));
                 let used_size = if has_objects { 240usize } else { 208 };
                 let mut bytes = vec![0; used_size];
                 bytes[..8].copy_from_slice(crate::format::HEADER_SIGNATURE);
@@ -395,13 +423,9 @@ mod tests {
                     bytes[208] = crate::format::OBJECT_DATA_HASH_TABLE;
                     bytes[216..224].copy_from_slice(&32u64.to_le_bytes());
                 }
-                std::fs::write(&path, bytes).unwrap();
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&path)
-                    .unwrap()
-                    .set_len(ALLOCATED_SIZE)
-                    .unwrap();
+                backing.write_all(&bytes).unwrap();
+                backing.set_len(ALLOCATED_SIZE).unwrap();
+                fcntl_add_seals(&backing, SealFlags::WRITE | SealFlags::SHRINK).unwrap();
 
                 let file = JournalFile::open(
                     path,

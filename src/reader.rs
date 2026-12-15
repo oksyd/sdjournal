@@ -182,7 +182,7 @@ fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::R
                 "unexpected EOF",
             ));
         }
-        offset = offset.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        offset = offset.saturating_add(n as u64);
         buf = &mut buf[n..];
     }
     Ok(())

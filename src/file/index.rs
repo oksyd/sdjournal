@@ -7,7 +7,7 @@ use crate::format::{
     compression_from_object_flags,
 };
 use crate::reader::ByteBuf;
-use crate::util::{checked_add_u64, read_u64_le};
+use crate::util::{checked_add_u64, checked_byte_len, read_u64_le};
 
 #[derive(Debug, Clone, Copy)]
 struct HashItem {
@@ -23,7 +23,7 @@ struct DataObjectMeta {
     entry_array_offset: u64,
     n_entries: u64,
     flags: u8,
-    size: u64,
+    size: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -143,8 +143,7 @@ impl JournalFile {
             if steps > self.inner.config.max_object_chain_steps {
                 return Err(SdJournalError::LimitExceeded {
                     kind: LimitKind::ObjectChainSteps,
-                    limit: u64::try_from(self.inner.config.max_object_chain_steps)
-                        .unwrap_or(u64::MAX),
+                    limit: self.inner.config.max_object_chain_steps as u64,
                 });
             }
 
@@ -218,6 +217,14 @@ impl JournalFile {
         })
     }
 
+    fn data_header_size(&self) -> usize {
+        if self.inner.header.is_compact() {
+            72
+        } else {
+            64
+        }
+    }
+
     fn read_data_object_meta(&self, offset: u64) -> Result<DataObjectMeta> {
         self.validate_object_offset(offset)?;
         let oh_bytes = self.read_bytes(offset, 16)?;
@@ -230,24 +237,19 @@ impl JournalFile {
             });
         }
 
-        let min_size = if self.inner.header.is_compact() {
-            72u64
-        } else {
-            64u64
-        };
-        if oh.size < min_size {
+        let min_size = self.data_header_size();
+        if oh.size < min_size as u64 {
             return Err(SdJournalError::Corrupt {
                 path: Some(self.inner.path.clone()),
                 offset: Some(offset),
                 reason: format!("DATA object too small: {}", oh.size),
             });
         }
-        if oh.size > self.inner.config.max_object_size_bytes {
-            return Err(SdJournalError::LimitExceeded {
-                kind: LimitKind::ObjectSizeBytes,
-                limit: self.inner.config.max_object_size_bytes,
-            });
-        }
+        let size = checked_byte_len(
+            LimitKind::ObjectSizeBytes,
+            self.inner.config.max_object_size_bytes,
+            oh.size,
+        )?;
         let end = offset
             .checked_add(oh.size)
             .ok_or_else(|| self.metadata_error(Some(offset), "DATA object range overflow"))?;
@@ -261,7 +263,7 @@ impl JournalFile {
             ));
         }
 
-        let buf = self.read_bytes(offset, usize::try_from(min_size).unwrap_or(usize::MAX))?;
+        let buf = self.read_bytes(offset, min_size)?;
         let buf = buf.as_slice();
 
         let hash = read_u64_le(buf, 16).ok_or_else(|| SdJournalError::Corrupt {
@@ -297,26 +299,15 @@ impl JournalFile {
             entry_array_offset,
             n_entries,
             flags: oh.flags,
-            size: oh.size,
+            size,
         })
     }
 
     fn read_data_payload_bytes(&self, offset: u64, meta: &DataObjectMeta) -> Result<ByteBuf> {
         // Metadata parsing has already checked the size, committed bounds, and complete prefix.
-        let payload_offset = if self.inner.header.is_compact() {
-            72u64
-        } else {
-            64u64
-        };
-
-        let payload_len_u64 = meta.size - payload_offset;
-        let payload_len =
-            usize::try_from(payload_len_u64).map_err(|_| SdJournalError::LimitExceeded {
-                kind: LimitKind::ObjectSizeBytes,
-                limit: self.inner.config.max_object_size_bytes,
-            })?;
-
-        let payload_offset = checked_add_u64(offset, payload_offset, "DATA payload offset")?;
+        let prefix = self.data_header_size();
+        let payload_len = meta.size - prefix;
+        let payload_offset = checked_add_u64(offset, prefix as u64, "DATA payload offset")?;
         let payload = self.read_bytes(payload_offset, payload_len)?;
 
         let payload = match compression_from_object_flags(meta.flags)? {

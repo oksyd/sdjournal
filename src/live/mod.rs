@@ -6,10 +6,9 @@ mod tokio;
 mod watcher;
 
 use crate::config::{JournalConfig, LiveQueueFullPolicy};
-use crate::cursor::{Cursor, SdJournalEntryKey, compare_entry_keys, same_entry};
+use crate::cursor::{Cursor, SdJournalEntryKey, same_entry, select_entry_source};
 use crate::entry::{EntryRef, LiveEntry};
 use crate::error::{LimitKind, Result, SdJournalError};
-use crate::file::JournalFile;
 use crate::filter::Filter;
 use crate::journal::{Journal, discover_journal_candidates};
 #[cfg(test)]
@@ -24,7 +23,7 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
-use self::replay::ReplayState;
+use self::replay::{ReplayState, ReplayStep};
 #[cfg(target_os = "linux")]
 use self::tail::collect_watch_paths;
 use self::tail::{
@@ -47,7 +46,35 @@ struct SubscriptionState {
     replay_file_tails: HashMap<[u8; 16], u64>,
     replayed_entries: RecentEntries,
     deferred_live: VecDeque<LiveEntry>,
-    terminal_error: Option<SdJournalError>,
+    pending_error: Option<SdJournalError>,
+}
+
+impl SubscriptionState {
+    fn stop_replay(&mut self) {
+        self.replay = None;
+        self.deferred_live.clear();
+    }
+
+    fn dispatch_error(&mut self, error: SdJournalError) -> usize {
+        // Keep errors pending even with a full channel. Blocking here would stall unrelated
+        // subscribers. A retained replay can continue past an individual decoding error.
+        match self.tx.try_send(Err(error)) {
+            Ok(()) => {
+                if self.replay.is_none() {
+                    self.alive.store(false, AtomicOrdering::Release);
+                }
+                1
+            }
+            Err(TrySendError::Full(item)) => {
+                self.pending_error = item.err();
+                0
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.alive.store(false, AtomicOrdering::Release);
+                0
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -121,15 +148,6 @@ enum SendOutcome {
     Closed,
 }
 
-struct RefreshedFile {
-    tracked_idx: usize,
-    next_tail: self::tail::FileTailCursor,
-    next_live_state: crate::file::LiveFileState,
-    modified: Option<std::time::SystemTime>,
-    entries: Vec<EntryRef>,
-    exhausted: bool,
-}
-
 /// Shared live journal engine for multi-subscription tailing.
 ///
 /// `LiveJournal` keeps one watcher plus lightweight per-file tail checkpoints. Ordinary appends
@@ -177,14 +195,14 @@ struct RefreshedFile {
 /// systemd_filter.match_unit("systemd.service");
 /// let systemd = live.subscribe(systemd_filter)?;
 ///
-/// let engine = thread::spawn(move || live.run());
+/// let engine = thread::Builder::new().spawn(move || live.run())?;
 ///
-/// let _entry = sshd.recv().expect("engine stopped")?;
-/// let _entry = systemd.recv().expect("engine stopped")?;
+/// let _entry = sshd.recv()??;
+/// let _entry = systemd.recv()??;
 ///
 /// drop(sshd);
 /// drop(systemd);
-/// engine.join().expect("live engine thread panicked")?;
+/// engine.join().map_err(|_| "live engine thread panicked")??;
 /// # Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
 /// ```
 pub struct LiveJournal {
@@ -347,6 +365,9 @@ impl LiveJournal {
     /// This opens an isolated snapshot to establish the replay boundary. Prefer
     /// [`LiveJournal::subscribe`] when only future entries are needed.
     /// Filter validation and starting-cursor resolution errors are returned during registration.
+    /// A failed snapshot read is retried once on the next replay turn. A persistent I/O failure
+    /// or a replay limit violation sends an error to this subscription and closes it.
+    /// Individual decoding errors are delivered through the subscription and replay continues.
     /// Cursor-based subscriptions return [`SdJournalError::NotFound`] if no journal files
     /// remain; timestamp-only subscriptions can still wait for future files.
     pub fn subscribe_with_options(
@@ -378,7 +399,6 @@ impl LiveJournal {
                 &filter,
                 options.after_cursor,
                 options.since_realtime,
-                &self.config,
             )?;
             (Some(replay), snapshot.file_tails)
         } else {
@@ -393,7 +413,7 @@ impl LiveJournal {
             replay_file_tails,
             replayed_entries: RecentEntries::new(live_dedup_capacity(&self.config)),
             deferred_live: VecDeque::new(),
-            terminal_error: None,
+            pending_error: None,
         });
 
         Ok(LiveSubscription {
@@ -408,7 +428,8 @@ impl LiveJournal {
     ///
     /// Returns the total number of subscription deliveries performed during this cycle.
     /// This may be larger than the number of journal entries because one entry can match multiple
-    /// subscriptions.
+    /// subscriptions. Deliveries include errors sent to individual subscriptions.
+    /// Engine-wide failures are returned directly by this method.
     ///
     /// Waiting for filesystem changes takes at most [`JournalConfig::poll_interval`]. On Linux
     /// this uses inotify when possible and falls back to polling. File reads and delivery are not
@@ -422,7 +443,7 @@ impl LiveJournal {
         }
 
         if self.prefer_replay_work
-            && let Some(deliveries) = self.dispatch_next_replay_batch()?
+            && let Some(deliveries) = self.dispatch_next_replay_batch()
         {
             self.remove_closed_subscriptions();
             return Ok(deliveries);
@@ -439,7 +460,7 @@ impl LiveJournal {
             }
         }
 
-        if let Some(deliveries) = self.dispatch_next_replay_batch()? {
+        if let Some(deliveries) = self.dispatch_next_replay_batch() {
             self.remove_closed_subscriptions();
             return Ok(deliveries);
         }
@@ -497,7 +518,7 @@ impl LiveJournal {
                     || self
                         .subscriptions
                         .iter()
-                        .any(|subscription| subscription.terminal_error.is_some()))
+                        .any(|subscription| subscription.pending_error.is_some()))
             {
                 thread::sleep(self.config.poll_interval);
             }
@@ -596,43 +617,37 @@ impl LiveJournal {
         }
     }
 
-    fn dispatch_next_replay_batch(&mut self) -> Result<Option<usize>> {
-        let Some(idx) = self.next_replay_subscription_index() else {
-            return Ok(None);
-        };
-        // Failed replay work still consumes its scheduling turn. Otherwise a persistent
-        // replay error would prevent subsequent polls from observing healthy live files.
+    fn dispatch_next_replay_batch(&mut self) -> Option<usize> {
+        let idx = self.next_replay_subscription_index()?;
         self.prefer_replay_work = false;
-        self.next_replay_index = idx.saturating_add(1);
-
-        if self.subscriptions[idx].terminal_error.is_some() {
-            return Ok(Some(self.dispatch_terminal_error(idx)));
-        }
+        self.next_replay_index = idx + 1;
 
         let sub = &mut self.subscriptions[idx];
+        if let Some(error) = sub.pending_error.take() {
+            return Some(sub.dispatch_error(error));
+        }
         let Some(replay) = sub.replay.as_mut() else {
-            return Ok(Some(self.dispatch_deferred_live_batch(idx)));
+            return Some(self.dispatch_deferred_live_batch(idx));
         };
-        if matches!(replay.remaining, Some(0)) {
-            let limit = self.config.max_live_replay_entries.unwrap_or(0);
-            return Err(SdJournalError::LimitExceeded {
-                kind: LimitKind::LiveReplayEntries,
-                limit: u64::try_from(limit).unwrap_or(u64::MAX),
-            });
+        let (entries, exhausted) = match replay.collect_batch(self.config.max_live_batch_entries) {
+            Ok(ReplayStep::Batch { entries, exhausted }) => (entries, exhausted),
+            Ok(ReplayStep::Retry) => {
+                self.retry_backoff_requested = true;
+                return Some(0);
+            }
+            Ok(ReplayStep::EntryError(error)) => return Some(sub.dispatch_error(error)),
+            Err(error) => {
+                let entries = replay.take_undelivered();
+                sub.stop_replay();
+                if entries.is_empty() {
+                    return Some(sub.dispatch_error(error));
+                }
+                sub.pending_error = Some(error);
+                (entries, true)
+            }
         };
-
-        let limit = replay
-            .remaining
-            .map_or(self.config.max_live_batch_entries, |remaining| {
-                self.config.max_live_batch_entries.min(remaining)
-            });
-        let batch = replay.collect_batch(limit)?;
-        let consumed = batch.entries.len();
-        let batch_exhausted = batch.exhausted;
-
         let mut delivered = 0usize;
-        let mut closed = false;
-        for entry in batch.entries {
+        for entry in entries {
             let key = entry.entry_key();
             match send_live_item(
                 &sub.tx,
@@ -642,8 +657,8 @@ impl LiveJournal {
                 SendOutcome::Delivered => delivered = delivered.saturating_add(1),
                 SendOutcome::Dropped => {}
                 SendOutcome::Closed => {
-                    closed = true;
-                    break;
+                    sub.alive.store(false, AtomicOrdering::Release);
+                    return Some(delivered);
                 }
             }
             sub.replayed_entries.insert(key);
@@ -653,45 +668,10 @@ impl LiveJournal {
                 .retain(|entry| !same_entry(&entry.entry_key(), &key));
         }
 
-        if closed {
-            sub.alive.store(false, AtomicOrdering::Release);
-            return Ok(Some(delivered));
-        }
-
-        if let Some(remaining) = replay.remaining.as_mut() {
-            *remaining = remaining.saturating_sub(consumed);
-        }
-        if batch_exhausted {
+        if exhausted {
             sub.replay = None;
         }
-
-        Ok(Some(delivered))
-    }
-
-    fn dispatch_terminal_error(&mut self, idx: usize) -> usize {
-        let Some(error) = self.subscriptions[idx].terminal_error.take() else {
-            return 0;
-        };
-        match self.subscriptions[idx].tx.try_send(Err(error)) {
-            Ok(()) => {
-                self.subscriptions[idx]
-                    .alive
-                    .store(false, AtomicOrdering::Release);
-                1
-            }
-            Err(TrySendError::Full(item)) => {
-                // try_send returns the exact item passed above, which is always an error.
-                self.subscriptions[idx].terminal_error = item.err();
-                thread::yield_now();
-                0
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                self.subscriptions[idx]
-                    .alive
-                    .store(false, AtomicOrdering::Release);
-                0
-            }
-        }
+        Some(delivered)
     }
 
     fn dispatch_deferred_live_batch(&mut self, idx: usize) -> usize {
@@ -726,9 +706,7 @@ impl LiveJournal {
             .chain(0..start)
             .find(|&idx| {
                 let sub = &self.subscriptions[idx];
-                sub.terminal_error.is_some()
-                    || sub.replay.is_some()
-                    || !sub.deferred_live.is_empty()
+                sub.pending_error.is_some() || sub.replay.is_some() || !sub.deferred_live.is_empty()
             })
     }
 
@@ -782,90 +760,24 @@ impl LiveJournal {
         let mut unfinished_paths = Vec::new();
         let mut skipped_file = !deferred_paths.is_empty();
 
-        for template in snapshot {
-            let identity = (template.file_id, template.seqnum_id);
-            let mut tracked = old_by_identity.remove(&identity).unwrap_or_else(|| {
-                let mut tracked = template.clone();
-                tracked.live_state = crate::file::LiveFileState {
-                    used_size: 0,
-                    file_len: 0,
-                    n_entries: 0,
-                    entry_array_offset: 0,
-                    tail_object_offset: 0,
-                };
-                tracked.tail = self::tail::FileTailCursor::at_start();
-                tracked
-            });
-            tracked.path = template.path.clone();
-            tracked.modified = template.modified;
-
-            let remaining = self
-                .config
-                .max_live_batch_entries
-                .saturating_sub(pending_count);
+        for mut tracked in snapshot {
+            let identity = (tracked.file_id, tracked.seqnum_id);
+            tracked.resume_from(old_by_identity.remove(&identity));
+            let remaining = self.config.max_live_batch_entries - pending_count;
             if remaining == 0 {
                 deferred_paths.push(tracked.path.clone());
-                rebuilt.push(tracked);
-                continue;
-            }
-
-            // Discovery validates the tail metadata, but a writer can rotate the file between
-            // opens, or an appended ENTRY can reference unreadable DATA. Keep this file's old
-            // checkpoint in either case so it can be retried without stopping healthy streams.
-            let refreshed = (|| {
-                let file = JournalFile::open(tracked.path.clone(), &self.config)?;
-                if file.file_id() != tracked.file_id || file.seqnum_id() != tracked.seqnum_id {
-                    return Err(SdJournalError::Transient {
-                        path: Some(tracked.path.clone()),
-                        reason: "journal file changed identity during topology refresh".to_string(),
-                    });
+            } else if let Some(delta) = tracked.read_delta(&self.config, remaining)? {
+                if !delta.exhausted {
+                    unfinished_paths.push(tracked.path.clone());
                 }
-                let new_state = file.live_state();
-                if new_state.used_size < tracked.live_state.used_size
-                    || new_state.file_len < tracked.live_state.file_len
-                    || new_state.n_entries < tracked.live_state.n_entries
-                {
-                    return Err(SdJournalError::Transient {
-                        path: Some(tracked.path.clone()),
-                        reason: "journal file moved backwards during topology refresh".to_string(),
-                    });
+                let entries = delta.commit(&mut tracked);
+                if !entries.is_empty() {
+                    pending_count += entries.len();
+                    sources.push(entries);
                 }
-
-                let mut next_tail = tracked.tail.clone();
-                let batch = next_tail.drain_new_offsets(&file, remaining)?;
-                let mut entries = Vec::with_capacity(batch.offsets.len());
-                for offset in batch.offsets {
-                    entries.push(file.read_entry_ref(offset)?);
-                }
-                Ok((
-                    next_tail,
-                    new_state,
-                    entries,
-                    batch.exhausted,
-                    file.modified_at_open(),
-                ))
-            })();
-            let (next_tail, new_state, entries, exhausted, modified) = match refreshed {
-                Ok(refreshed) => refreshed,
-                Err(error) if is_skippable_live_file_error(&error) => {
-                    warn_skipped_live_file(&tracked.path, &error);
-                    skipped_file = true;
-                    deferred_paths.push(tracked.path.clone());
-                    rebuilt.push(tracked);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            pending_count = pending_count.saturating_add(entries.len());
-            tracked.tail = next_tail;
-            tracked.modified = modified;
-            if exhausted {
-                tracked.live_state = new_state;
             } else {
-                unfinished_paths.push(tracked.path.clone());
-            }
-            if !entries.is_empty() {
-                sources.push(VecDeque::from(entries));
+                skipped_file = true;
+                deferred_paths.push(tracked.path.clone());
             }
             rebuilt.push(tracked);
         }
@@ -930,27 +842,19 @@ impl LiveJournal {
                 continue;
             };
 
-            let remaining = self
-                .config
-                .max_live_batch_entries
-                .saturating_sub(pending_count);
-            if remaining == 0 {
-                deferred_paths.extend_from_slice(&paths[pos..]);
-                break;
-            }
-            let Some(refreshed) = self.refresh_tracked_file(idx, remaining)? else {
+            let remaining = self.config.max_live_batch_entries - pending_count;
+            let Some(delta) = self.tracked_files[idx].read_delta(&self.config, remaining)? else {
                 needs_topology_refresh = true;
                 break;
             };
-            pending_count = pending_count.saturating_add(refreshed.entries.len());
-            if pending_count >= self.config.max_live_batch_entries {
+            pending_count += delta.entries.len();
+            let exhausted = delta.exhausted;
+            refreshed_files.push((idx, delta));
+            if pending_count == self.config.max_live_batch_entries {
                 deferred_paths.extend_from_slice(&paths[pos + 1..]);
-                if !refreshed.exhausted {
+                if !exhausted {
                     deferred_paths.push(path.clone());
                 }
-            }
-            refreshed_files.push(refreshed);
-            if pending_count >= self.config.max_live_batch_entries {
                 break;
             }
         }
@@ -959,11 +863,12 @@ impl LiveJournal {
             return self.refresh_topology_and_dispatch();
         }
 
+        // Commit only after every required read succeeds so errors can retry the same paths.
         let sources = refreshed_files
-            .iter_mut()
-            .map(|refreshed| VecDeque::from(std::mem::take(&mut refreshed.entries)))
+            .into_iter()
+            .map(|(idx, delta)| delta.commit(&mut self.tracked_files[idx]))
+            .filter(|entries| !entries.is_empty())
             .collect();
-        self.commit_refreshed_files(refreshed_files);
         self.pending_modified_paths.extend(deferred_paths);
         self.deduplicate_pending_paths();
 
@@ -974,81 +879,6 @@ impl LiveJournal {
         // Each source is already ordered by its per-file ENTRY_ARRAY. A pairwise k-way merge is
         // required here because systemd's conditional journal ordering is not a transitive `Ord`.
         Ok(self.dispatch_entries(merge_entry_sources(sources)))
-    }
-
-    fn refresh_tracked_file(&self, idx: usize, limit: usize) -> Result<Option<RefreshedFile>> {
-        let old_state = self.tracked_files[idx].live_state;
-        let reopened = match JournalFile::open(self.tracked_files[idx].path.clone(), &self.config) {
-            Ok(file) => file,
-            Err(err) if is_skippable_live_file_error(&err) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let modified = reopened.modified_at_open();
-
-        let tracked = &self.tracked_files[idx];
-        if reopened.file_id() != tracked.file_id || reopened.seqnum_id() != tracked.seqnum_id {
-            return Ok(None);
-        }
-
-        let new_state = reopened.live_state();
-        if new_state.used_size < old_state.used_size
-            || new_state.file_len < old_state.file_len
-            || new_state.n_entries < old_state.n_entries
-        {
-            return Ok(None);
-        }
-        if new_state == old_state {
-            return Ok(Some(RefreshedFile {
-                tracked_idx: idx,
-                next_tail: tracked.tail.clone(),
-                next_live_state: new_state,
-                modified,
-                entries: Vec::new(),
-                exhausted: true,
-            }));
-        }
-
-        let mut next_tail = tracked.tail.clone();
-        let batch = match next_tail.drain_new_offsets(&reopened, limit) {
-            Ok(batch) => batch,
-            Err(SdJournalError::Transient { .. }) | Err(SdJournalError::Corrupt { .. }) => {
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        };
-
-        let mut entries = Vec::with_capacity(batch.offsets.len());
-        for offset in batch.offsets {
-            match reopened.read_entry_ref(offset) {
-                Ok(entry) => entries.push(entry),
-                Err(err) if is_skippable_live_file_error(&err) => {
-                    warn_live_file_error("skipping corrupt live entry", &err);
-                    return Ok(None);
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(Some(RefreshedFile {
-            tracked_idx: idx,
-            next_tail,
-            next_live_state: if batch.exhausted {
-                new_state
-            } else {
-                old_state
-            },
-            modified,
-            entries,
-            exhausted: batch.exhausted,
-        }))
-    }
-
-    fn commit_refreshed_files(&mut self, refreshed_files: Vec<RefreshedFile>) {
-        for refreshed in refreshed_files {
-            let tracked = &mut self.tracked_files[refreshed.tracked_idx];
-            tracked.tail = refreshed.next_tail;
-            tracked.live_state = refreshed.next_live_state;
-            tracked.modified = refreshed.modified;
-        }
     }
 
     fn dispatch_entries(&mut self, pending: Vec<EntryRef>) -> usize {
@@ -1068,7 +898,9 @@ impl LiveJournal {
             matched.clear();
 
             for (idx, sub) in self.subscriptions.iter_mut().enumerate() {
-                if !sub.alive.load(AtomicOrdering::Acquire) || sub.terminal_error.is_some() {
+                if !sub.alive.load(AtomicOrdering::Acquire)
+                    || (sub.pending_error.is_some() && sub.replay.is_none())
+                {
                     continue;
                 }
 
@@ -1122,9 +954,8 @@ impl LiveJournal {
                                 continue;
                             }
                             LiveQueueFullPolicy::Block => {
-                                sub.replay = None;
-                                sub.deferred_live.clear();
-                                sub.terminal_error = Some(SdJournalError::Transient {
+                                sub.stop_replay();
+                                sub.pending_error = Some(SdJournalError::Transient {
                                     path: None,
                                     reason: format!(
                                         "live replay catch-up buffer exceeded {} entries",
@@ -1323,11 +1154,12 @@ fn validate_live_config(config: &JournalConfig) -> Result<()> {
             reason: "live_channel_capacity must be greater than zero".to_string(),
         });
     }
-    // The queued values alone must fit a representable allocation. This checks the public item
-    // type, without depending on the standard channel's private slot layout or reserving memory.
-    if std::alloc::Layout::array::<Result<LiveEntry>>(config.live_channel_capacity).is_err() {
+    if config.live_channel_capacity > JournalConfig::MAX_LIVE_CHANNEL_CAPACITY {
         return Err(SdJournalError::InvalidQuery {
-            reason: "live_channel_capacity is too large to represent a bounded channel".to_string(),
+            reason: format!(
+                "live_channel_capacity must not exceed {}",
+                JournalConfig::MAX_LIVE_CHANNEL_CAPACITY
+            ),
         });
     }
     if config.max_live_batch_entries == 0 {
@@ -1431,46 +1263,24 @@ fn live_dedup_capacity(config: &JournalConfig) -> usize {
 }
 
 fn merge_entry_sources(mut sources: Vec<VecDeque<EntryRef>>) -> Vec<EntryRef> {
-    let capacity = sources
-        .iter()
-        .fold(0usize, |total, source| total.saturating_add(source.len()));
-    let mut merged = Vec::with_capacity(capacity);
-
+    let mut merged = Vec::with_capacity(sources.iter().map(VecDeque::len).sum());
     loop {
-        let mut selected: Option<usize> = None;
-        for (idx, source) in sources.iter().enumerate() {
-            let Some(candidate) = source.front() else {
-                continue;
-            };
-            let Some(best_idx) = selected else {
-                selected = Some(idx);
-                continue;
-            };
-            let Some(best) = sources[best_idx].front() else {
-                continue;
-            };
-            let ordering = compare_entry_keys(&candidate.entry_key(), &best.entry_key());
-            // Ascending source indices keep the first source on an equal key.
-            if ordering.is_lt() {
-                selected = Some(idx);
-            }
-        }
-
-        let Some(selected) = selected else {
-            break;
-        };
-        let Some(entry) = sources[selected].pop_front() else {
+        let heads = sources.iter_mut().filter_map(|source| {
+            let key = source.front()?.entry_key();
+            Some((source, key))
+        });
+        let Some(entry) = select_entry_source(heads, false).and_then(VecDeque::pop_front) else {
             break;
         };
         merged.push(entry);
     }
-
     merged
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::compare_entry_keys;
 
     #[test]
     fn permission_denied_is_a_retryable_live_file_error() {
@@ -1700,8 +1510,8 @@ mod tests {
             }),
         };
         live.subscriptions[1].replay =
-            Some(ReplayState::new(journal, &live.filter(), None, None, &config).unwrap());
-        live.subscriptions[2].terminal_error = Some(SdJournalError::NotFound);
+            Some(ReplayState::new(journal, &live.filter(), None, None).unwrap());
+        live.subscriptions[2].pending_error = Some(SdJournalError::NotFound);
         for (start, expected) in [(0, 1), (1, 1), (2, 2), (3, 1), (usize::MAX, 1)] {
             live.next_replay_index = start;
             assert_eq!(live.next_replay_subscription_index(), Some(expected));

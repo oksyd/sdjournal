@@ -1,5 +1,5 @@
 use super::index::DataObjectRef;
-use super::{EntryMeta, JournalFile};
+use super::{EntryMeta, JournalFile, ParsedEntryHeader};
 use crate::error::{LimitKind, Result, SdJournalError};
 use crate::format::{OBJECT_ENTRY_ARRAY, ObjectHeader, STATE_ONLINE};
 use crate::util::{read_u32_le, read_u64_le};
@@ -366,6 +366,12 @@ impl FileEntryIter {
             arrays: EntryArrayCursor::new_after_offset(file, index, reverse, after_entry_offset)?,
         })
     }
+
+    pub(crate) fn next_header(&mut self) -> Option<Result<ParsedEntryHeader>> {
+        self.arrays
+            .next()
+            .map(|offset| offset.and_then(|offset| self.arrays.file.read_entry_header(offset)))
+    }
 }
 
 impl JournalFile {
@@ -382,14 +388,11 @@ impl JournalFile {
             self.inner.header.n_entries,
             false,
         )?;
-        let index = Arc::new(EntryIndex { arrays });
-        let _ = self.inner.entry_index.set(Arc::clone(&index));
-        Ok(self
+        let index = self
             .inner
             .entry_index
-            .get()
-            .map(Arc::clone)
-            .unwrap_or(index))
+            .get_or_init(|| Arc::new(EntryIndex { arrays }));
+        Ok(Arc::clone(index))
     }
 
     pub(crate) fn read_entry_array_items(&self, offset: u64) -> Result<Vec<u64>> {
@@ -449,9 +452,8 @@ impl Iterator for FileEntryIter {
     type Item = Result<EntryMeta>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.arrays
-            .next()
-            .map(|offset| offset.and_then(|offset| self.arrays.file.read_entry_meta(offset)))
+        self.next_header()
+            .map(|header| header.map(|header| header.key))
     }
 }
 
@@ -497,18 +499,12 @@ fn collect_entry_array_descriptors(
         if arrays.len() >= file.inner.config.max_object_chain_steps {
             return Err(SdJournalError::LimitExceeded {
                 kind: LimitKind::ObjectChainSteps,
-                limit: u64::try_from(file.inner.config.max_object_chain_steps).unwrap_or(u64::MAX),
+                limit: file.inner.config.max_object_chain_steps as u64,
             });
         }
 
         let layout = read_entry_array_layout(file, current)?;
-        let item_count = u64::try_from(layout.item_count).unwrap_or(u64::MAX);
-        let nominal_used_u64 = remaining.min(item_count);
-        let nominal_used =
-            usize::try_from(nominal_used_u64).map_err(|_| SdJournalError::LimitExceeded {
-                kind: LimitKind::ObjectSizeBytes,
-                limit: file.inner.config.max_object_size_bytes,
-            })?;
+        let nominal_used = remaining.min(layout.item_count as u64) as usize;
         if nominal_used == 0 {
             if file.inner.header.state == STATE_ONLINE && allow_online_snapshot_truncate {
                 break;
@@ -518,7 +514,7 @@ fn collect_entry_array_descriptors(
                 "ENTRY_ARRAY chain contains more objects than entry metadata requires",
             ));
         }
-        let (used_items, first, last, reached_snapshot_tail) = validate_entry_array_prefix(
+        let descriptor = validate_entry_array_prefix(
             file,
             current,
             layout,
@@ -526,21 +522,15 @@ fn collect_entry_array_descriptors(
             previous_last,
             allow_online_snapshot_truncate,
         )?;
-        if used_items != 0 {
-            previous_last = Some(last);
-            arrays.push(EntryArrayDescriptor {
-                offset: current,
-                layout,
-                used_items,
-                first,
-                last,
-            });
-            remaining = remaining.saturating_sub(u64::try_from(used_items).unwrap_or(u64::MAX));
+        if descriptor.used_items > 0 {
+            previous_last = Some(descriptor.last);
+            arrays.push(descriptor);
         }
-        if reached_snapshot_tail {
-            remaining = 0;
-            break;
+        if descriptor.used_items < nominal_used {
+            // The remainder belongs to a later online snapshot.
+            return Ok(arrays);
         }
+        remaining -= nominal_used as u64;
 
         let next = layout.next_entry_array_offset;
         // Strictly increasing links also exclude cycles, without a separate visited set.
@@ -550,8 +540,8 @@ fn collect_entry_array_descriptors(
                 format!("ENTRY_ARRAY next offset does not move forward ({next} <= {current})"),
             ));
         }
-        if file.inner.header.state != STATE_ONLINE && used_items < layout.item_count {
-            let first_unused = read_entry_array_item(file, current, &layout, used_items)?;
+        if file.inner.header.state != STATE_ONLINE && nominal_used < layout.item_count {
+            let first_unused = read_entry_array_item(file, current, &layout, nominal_used)?;
             if first_unused != 0 {
                 return Err(file.metadata_error(
                     Some(current),
@@ -602,8 +592,8 @@ fn validate_entry_array_prefix(
     nominal_used: usize,
     previous_last: Option<u64>,
     allow_online_snapshot_truncate: bool,
-) -> Result<(usize, u64, u64, bool)> {
-    let provisional = EntryArrayDescriptor {
+) -> Result<EntryArrayDescriptor> {
+    let mut descriptor = EntryArrayDescriptor {
         offset,
         layout,
         used_items: nominal_used,
@@ -612,16 +602,16 @@ fn validate_entry_array_prefix(
     };
     let items_per_chunk = (ENTRY_ARRAY_CHUNK_BYTES / layout.item_size).max(1);
     let mut validated = 0usize;
-    let mut first = None;
     let mut last = previous_last;
 
     while validated < nominal_used {
         let end = validated.saturating_add(items_per_chunk).min(nominal_used);
-        let items = read_entry_array_item_range(file, &provisional, validated, end)?;
+        let items = read_entry_array_item_range(file, &descriptor, validated, end)?;
         for value in items {
             if value > file.inner.header.tail_object_offset {
                 if file.inner.header.state == STATE_ONLINE && allow_online_snapshot_truncate {
-                    return Ok((validated, first.unwrap_or(0), last.unwrap_or(0), true));
+                    descriptor.used_items = validated;
+                    return Ok(descriptor);
                 }
                 return Err(file.metadata_error(
                     Some(offset),
@@ -647,13 +637,16 @@ fn validate_entry_array_prefix(
                     ),
                 ));
             }
-            first.get_or_insert(value);
+            if validated == 0 {
+                descriptor.first = value;
+            }
+            descriptor.last = value;
             last = Some(value);
             validated = validated.saturating_add(1);
         }
     }
 
-    Ok((validated, first.unwrap_or(0), last.unwrap_or(0), false))
+    Ok(descriptor)
 }
 
 fn locate_entry_array_for_offset(
@@ -835,6 +828,19 @@ fn read_entry_array_layout(file: &JournalFile, offset: u64) -> Result<EntryArray
     })
 }
 
+fn entry_array_item_offset(
+    file: &JournalFile,
+    offset: u64,
+    item_size: usize,
+    index: usize,
+) -> Result<u64> {
+    (index as u64)
+        .checked_mul(item_size as u64)
+        .and_then(|relative| relative.checked_add(24))
+        .and_then(|relative| offset.checked_add(relative))
+        .ok_or_else(|| file.metadata_error(Some(offset), "ENTRY_ARRAY item overflow"))
+}
+
 fn read_entry_array_item(
     file: &JournalFile,
     array_offset: u64,
@@ -850,16 +856,7 @@ fn read_entry_array_item(
             ),
         ));
     }
-    let relative = 24u64
-        .checked_add(
-            u64::try_from(index)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(layout.item_size as u64),
-        )
-        .ok_or_else(|| file.metadata_error(Some(array_offset), "ENTRY_ARRAY item overflow"))?;
-    let item_offset = array_offset
-        .checked_add(relative)
-        .ok_or_else(|| file.metadata_error(Some(array_offset), "ENTRY_ARRAY item overflow"))?;
+    let item_offset = entry_array_item_offset(file, array_offset, layout.item_size, index)?;
     let bytes = file.read_bytes(item_offset, layout.item_size)?;
     if layout.item_size == 4 {
         read_u32_le(bytes.as_slice(), 0)
@@ -900,17 +897,7 @@ fn read_entry_array_item_range(
             format!("ENTRY_ARRAY chunk exceeds {ENTRY_ARRAY_CHUNK_BYTES} bytes"),
         ));
     }
-    let relative = 24u64
-        .checked_add(
-            u64::try_from(start)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(array.layout.item_size as u64),
-        )
-        .ok_or_else(|| file.metadata_error(Some(array.offset), "ENTRY_ARRAY range overflow"))?;
-    let chunk_offset = array
-        .offset
-        .checked_add(relative)
-        .ok_or_else(|| file.metadata_error(Some(array.offset), "ENTRY_ARRAY range overflow"))?;
+    let chunk_offset = entry_array_item_offset(file, array.offset, array.layout.item_size, start)?;
     let bytes = file.read_bytes(chunk_offset, byte_len)?;
 
     let mut items = Vec::with_capacity(count);

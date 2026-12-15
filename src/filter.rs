@@ -205,7 +205,7 @@ impl Filter {
         if self.too_many_terms {
             return Err(SdJournalError::LimitExceeded {
                 kind: LimitKind::QueryTerms,
-                limit: u64::try_from(self.max_query_terms).unwrap_or(u64::MAX),
+                limit: self.max_query_terms as u64,
             });
         }
         Ok(())
@@ -216,7 +216,7 @@ impl Filter {
         if self.count_terms() > config.max_query_terms {
             return Err(SdJournalError::LimitExceeded {
                 kind: LimitKind::QueryTerms,
-                limit: u64::try_from(config.max_query_terms).unwrap_or(u64::MAX),
+                limit: config.max_query_terms as u64,
             });
         }
         for term in self

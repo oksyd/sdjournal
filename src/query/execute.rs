@@ -1,9 +1,9 @@
 use super::JournalQuery;
 use super::cursor::{CursorStart, build_cursor_start};
-use crate::cursor::{compare_entry_keys, same_entry};
+use crate::cursor::{same_entry, select_entry_source};
 use crate::entry::EntryRef;
 use crate::error::{Result, SdJournalError};
-use crate::file::{DataEntryOffsetIter, EntryMeta, FileEntryIter, JournalFile};
+use crate::file::{DataEntryOffsetIter, EntryMeta, FileEntryIter, JournalFile, ParsedEntryHeader};
 use crate::filter::MatchTerm;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -11,12 +11,20 @@ use std::collections::BinaryHeap;
 enum FileMetaIter {
     Empty,
     Single(FileBranchIter),
-    Or(SortedUnion<FileBranchIter, EntryMeta>),
+    Or(SortedUnion<FileBranchIter, ParsedEntryHeader>),
 }
 
 impl FileMetaIter {
+    fn branches(&self) -> &[FileBranchIter] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(branch) => std::slice::from_ref(branch),
+            Self::Or(union) => &union.iters,
+        }
+    }
+
     fn from_branch_iters(mut iters: Vec<FileBranchIter>, reverse: bool) -> Self {
-        iters.retain(|it| !matches!(&it.kind, BranchKind::Empty));
+        iters.retain(|it| !matches!(it, FileBranchIter::Empty));
         match iters.len() {
             0 => FileMetaIter::Empty,
             1 => FileMetaIter::Single(iters.remove(0)),
@@ -26,7 +34,7 @@ impl FileMetaIter {
 }
 
 impl Iterator for FileMetaIter {
-    type Item = Result<EntryMeta>;
+    type Item = Result<ParsedEntryHeader>;
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
@@ -63,6 +71,16 @@ impl UnionValue for EntryMeta {
 
     fn same_value(&self, other: &Self) -> bool {
         same_entry(self, other)
+    }
+}
+
+impl UnionValue for ParsedEntryHeader {
+    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        self.key.compare(&other.key)
+    }
+
+    fn same_value(&self, other: &Self) -> bool {
+        self.key.same_value(&other.key)
     }
 }
 
@@ -320,60 +338,52 @@ impl Iterator for OffsetIter {
     }
 }
 
-struct FileBranchIter {
-    file: JournalFile,
-    kind: BranchKind,
-    indexed_terms: Vec<MatchTerm>,
-}
-
-enum BranchKind {
+enum FileBranchIter {
     Empty,
-    Indexed { offset_iter: AndOffsetIter },
-    Scan { iter: FileEntryIter },
+    Indexed {
+        file: JournalFile,
+        offsets: AndOffsetIter,
+        terms: Vec<MatchTerm>,
+        head: Option<u64>,
+    },
+    Scan(FileEntryIter),
 }
 
 impl FileBranchIter {
     fn new(file: JournalFile, terms: &[&MatchTerm], reverse: bool) -> Result<Self> {
-        let indexed_terms: Vec<MatchTerm> = if file.is_online() {
-            Vec::new()
-        } else {
-            terms
-                .iter()
-                .filter(|term| !term.exact_payloads().is_empty())
-                .map(|term| (*term).clone())
-                .collect()
-        };
-
-        // While ONLINE, systemd commits the file-level ENTRY array/count before updating DATA
-        // postings. Even an internally valid index may therefore omit committed matches.
-        let kind = if indexed_terms.is_empty() {
-            BranchKind::Scan {
-                iter: file.entry_iter(reverse)?,
+        // ONLINE journals commit the file-level ENTRY array before updating DATA postings.
+        if file.is_online() {
+            return file.entry_iter(reverse).map(Self::Scan);
+        }
+        let terms: Vec<_> = terms
+            .iter()
+            .copied()
+            .filter(|term| !term.exact_payloads().is_empty())
+            .cloned()
+            .collect();
+        if terms.is_empty() {
+            return file.entry_iter(reverse).map(Self::Scan);
+        }
+        match Self::indexed_offsets(&file, &terms, reverse) {
+            Ok(Some(offsets)) => Ok(Self::Indexed {
+                file,
+                offsets,
+                terms,
+                head: None,
+            }),
+            Ok(None) => Ok(Self::Empty),
+            Err(SdJournalError::Corrupt { .. } | SdJournalError::Transient { .. }) => {
+                file.entry_iter(reverse).map(Self::Scan)
             }
-        } else {
-            match Self::indexed_branch(&file, &indexed_terms, reverse) {
-                Ok(kind) => kind,
-                Err(SdJournalError::Corrupt { .. } | SdJournalError::Transient { .. }) => {
-                    BranchKind::Scan {
-                        iter: file.entry_iter(reverse)?,
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-        };
-
-        Ok(Self {
-            file,
-            kind,
-            indexed_terms,
-        })
+            Err(error) => Err(error),
+        }
     }
 
-    fn indexed_branch(
+    fn indexed_offsets(
         file: &JournalFile,
         terms: &[MatchTerm],
         reverse: bool,
-    ) -> Result<BranchKind> {
+    ) -> Result<Option<AndOffsetIter>> {
         let mut data_refs = Vec::with_capacity(terms.len());
         for term in terms {
             let mut refs = Vec::new();
@@ -381,7 +391,7 @@ impl FileBranchIter {
                 refs.extend(file.find_data_objects(payload)?);
             }
             if refs.is_empty() {
-                return Ok(BranchKind::Empty);
+                return Ok(None);
             }
             data_refs.push(refs);
         }
@@ -402,43 +412,30 @@ impl FileBranchIter {
                 iters.push(OffsetIter::Or(SortedUnion::new(term_iters, reverse)));
             }
         }
-        Ok(BranchKind::Indexed {
-            offset_iter: AndOffsetIter::new(iters, reverse),
-        })
+        Ok(Some(AndOffsetIter::new(iters, reverse)))
     }
 }
 
 impl Iterator for FileBranchIter {
-    type Item = Result<EntryMeta>;
+    type Item = Result<ParsedEntryHeader>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match &mut self.kind {
-            BranchKind::Empty => None,
-            BranchKind::Indexed { offset_iter } => {
-                let entry_offset = match offset_iter.next()? {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                };
-
-                let entry = match self.file.read_entry_ref(entry_offset) {
-                    Ok(entry) => entry,
-                    Err(error) => return Some(Err(error)),
-                };
-                let meta = entry.entry_key();
-                if !self
-                    .indexed_terms
-                    .iter()
-                    .all(|term| term.matches(entry.iter_fields()))
-                {
-                    return Some(Err(self.file.metadata_error(
-                        Some(entry_offset),
-                        "DATA index references an ENTRY that does not contain the indexed field",
-                    )));
-                }
-
-                Some(Ok(meta))
+        match self {
+            Self::Empty => None,
+            Self::Scan(iter) => iter.next_header(),
+            Self::Indexed {
+                file,
+                offsets,
+                head,
+                ..
+            } => {
+                *head = None;
+                Some(offsets.next()?.and_then(|offset| {
+                    let header = file.read_entry_header(offset)?;
+                    *head = Some(offset);
+                    Ok(header)
+                }))
             }
-            BranchKind::Scan { iter } => iter.next(),
         }
     }
 }
@@ -454,8 +451,9 @@ pub(crate) struct JournalIter {
     cursor_reached: bool,
     produced: usize,
     last_selected: Option<EntryMeta>,
+    pending_match: Option<EntryRef>,
     sources: Vec<FileSource>,
-    candidates: Vec<Option<EntryMeta>>,
+    candidates: Vec<Option<ParsedEntryHeader>>,
     initialized_sources: usize,
     failed_source: Option<usize>,
     initialization_errors: std::vec::IntoIter<SdJournalError>,
@@ -467,6 +465,30 @@ struct FileSource {
     iter: FileMetaIter,
 }
 
+impl FileSource {
+    fn validate_postings(&self, entry: &EntryRef) -> Result<()> {
+        // The heap advances the winning branch only on the next request. Every OR branch
+        // pointing at this physical entry can therefore validate against the same decode.
+        let offset = entry.entry_key().entry_offset;
+        for branch in self.iter.branches() {
+            if let FileBranchIter::Indexed {
+                head: Some(head),
+                terms,
+                ..
+            } = branch
+                && *head == offset
+                && !terms.iter().all(|term| term.matches(entry.iter_fields()))
+            {
+                return Err(self.file.metadata_error(
+                    Some(offset),
+                    "DATA index references an ENTRY that does not contain the indexed field",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl JournalIter {
     pub(super) fn new(query: JournalQuery) -> Result<Self> {
         if matches!(query.limit, Some(0)) {
@@ -476,6 +498,7 @@ impl JournalIter {
                 cursor_reached: true,
                 produced: 0,
                 last_selected: None,
+                pending_match: None,
                 sources: Vec::new(),
                 candidates: Vec::new(),
                 initialized_sources: 0,
@@ -539,6 +562,7 @@ impl JournalIter {
             cursor_reached,
             produced: 0,
             last_selected: None,
+            pending_match: None,
             sources,
             candidates,
             initialized_sources: 0,
@@ -548,28 +572,27 @@ impl JournalIter {
         })
     }
 
-    fn select_next(&self) -> Option<(usize, EntryMeta)> {
-        let mut selected: Option<(usize, EntryMeta)> = None;
-        for (idx, candidate) in self.candidates.iter().copied().enumerate() {
-            let Some(candidate) = candidate else {
-                continue;
-            };
-            let Some((_, best)) = selected else {
-                selected = Some((idx, candidate));
-                continue;
-            };
-            let ordering = compare_entry_keys(&candidate, &best);
-            let replaces = if self.query.reverse {
-                ordering.is_gt()
-            } else {
-                ordering.is_lt()
-            };
-            // Equal entries retain the first source, providing a stable file-index tie break.
-            if replaces {
-                selected = Some((idx, candidate));
-            }
+    // A failed source may already have consumed its offset. Rebuild only on a retry,
+    // preserving the original journal snapshot, filter and time bounds.
+    pub(crate) fn resume_replay(&mut self, last: Option<&EntryRef>) -> Result<()> {
+        let mut query = self.query.clone();
+        if let Some(entry) = last {
+            query.after_cursor(entry.cursor());
         }
-        selected
+        *self = query.into_iter()?;
+        Ok(())
+    }
+
+    fn select_next(&self) -> Option<(usize, ParsedEntryHeader)> {
+        let heads = self
+            .candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, candidate)| {
+                let header = candidate.as_ref()?;
+                Some(((idx, header), header.key))
+            });
+        select_entry_source(heads, self.query.reverse).map(|(idx, header)| (idx, *header))
     }
 
     fn passes_cursor(&mut self, meta: &EntryMeta) -> bool {
@@ -601,6 +624,10 @@ impl Iterator for JournalIter {
     type Item = Result<EntryRef>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(entry) = self.pending_match.take() {
+            self.produced = self.produced.saturating_add(1);
+            return Some(Ok(entry));
+        }
         if self.done {
             return None;
         }
@@ -643,7 +670,7 @@ impl Iterator for JournalIter {
             // a successor. Track selection, not delivery: filters must not change merge order.
             if let Some(last) = self.last_selected {
                 for (source, candidate) in self.sources.iter_mut().zip(&mut self.candidates) {
-                    while candidate.is_some_and(|meta| same_entry(&last, &meta)) {
+                    while candidate.is_some_and(|header| same_entry(&last, &header.key)) {
                         match source.iter.next().transpose() {
                             Ok(meta) => *candidate = meta,
                             Err(error) => return Some(Err(error)),
@@ -652,7 +679,7 @@ impl Iterator for JournalIter {
                 }
                 self.last_selected = None;
             }
-            let (source_idx, meta) = match self.select_next() {
+            let (source_idx, header) = match self.select_next() {
                 Some(item) => item,
                 None => {
                     self.done = true;
@@ -660,6 +687,7 @@ impl Iterator for JournalIter {
                 }
             };
 
+            let meta = header.key;
             self.last_selected = Some(meta);
 
             let cursor_was_reached = self.cursor_reached;
@@ -673,10 +701,8 @@ impl Iterator for JournalIter {
                 continue;
             }
 
-            let entry = match self.sources[source_idx]
-                .file
-                .read_entry_ref(meta.entry_offset)
-            {
+            let source = &self.sources[source_idx];
+            let entry = match source.file.read_parsed_entry(header) {
                 Ok(e) => e,
                 Err(e) => {
                     // A corrupt physical copy must not consume another readable copy of the
@@ -689,7 +715,7 @@ impl Iterator for JournalIter {
                         .candidates
                         .iter()
                         .flatten()
-                        .any(|candidate| same_entry(candidate, &meta))
+                        .any(|candidate| same_entry(&candidate.key, &meta))
                     {
                         self.cursor_reached = cursor_was_reached;
                         self.done = false;
@@ -697,6 +723,13 @@ impl Iterator for JournalIter {
                     return Some(Err(e));
                 }
             };
+            if let Err(error) = source.validate_postings(&entry) {
+                // A damaged posting can coincide with a valid match from another OR branch.
+                if self.query.filter.matches(&entry) {
+                    self.pending_match = Some(entry);
+                }
+                return Some(Err(error));
+            }
             if !self.query.filter.matches(&entry) {
                 continue;
             }

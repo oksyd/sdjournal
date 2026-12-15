@@ -1,8 +1,9 @@
 use crate::config::JournalConfig;
+use crate::entry::EntryRef;
 use crate::error::{LimitKind, Result, SdJournalError};
 use crate::file::{JournalFile, LiveFileState};
 use crate::journal::{Journal, is_machine_id_dir, journal_from_snapshot_files};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -16,6 +17,87 @@ pub(super) struct TrackedFile {
     pub(super) live_state: LiveFileState,
     pub(super) tail: FileTailCursor,
     pub(super) modified: Option<SystemTime>,
+}
+
+pub(super) struct FileDelta {
+    tail: FileTailCursor,
+    state: LiveFileState,
+    modified: Option<SystemTime>,
+    pub(super) entries: VecDeque<EntryRef>,
+    pub(super) exhausted: bool,
+}
+
+impl FileDelta {
+    pub(super) fn commit(self, tracked: &mut TrackedFile) -> VecDeque<EntryRef> {
+        tracked.tail = self.tail;
+        tracked.modified = self.modified;
+        if self.exhausted {
+            tracked.live_state = self.state;
+        }
+        self.entries
+    }
+}
+
+impl TrackedFile {
+    pub(super) fn resume_from(&mut self, previous: Option<Self>) {
+        if let Some(previous) = previous {
+            self.live_state = previous.live_state;
+            self.tail = previous.tail;
+        } else {
+            self.live_state = LiveFileState::default();
+            self.tail = FileTailCursor::at_start();
+        }
+    }
+
+    // Both watcher events and rescans must leave the checkpoint untouched on a failed read.
+    pub(super) fn read_delta(
+        &self,
+        config: &JournalConfig,
+        limit: usize,
+    ) -> Result<Option<FileDelta>> {
+        match self.try_read_delta(config, limit) {
+            Ok(delta) => Ok(Some(delta)),
+            Err(error) if is_skippable_live_file_error(&error) => {
+                warn_skipped_live_file(&self.path, &error);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn try_read_delta(&self, config: &JournalConfig, limit: usize) -> Result<FileDelta> {
+        let file = JournalFile::open(self.path.clone(), config)?;
+        if file.file_id() != self.file_id || file.seqnum_id() != self.seqnum_id {
+            return Err(SdJournalError::Transient {
+                path: Some(self.path.clone()),
+                reason: "journal file changed identity during live refresh".to_string(),
+            });
+        }
+        let state = file.live_state();
+        if state.used_size < self.live_state.used_size
+            || state.file_len < self.live_state.file_len
+            || state.n_entries < self.live_state.n_entries
+        {
+            return Err(SdJournalError::Transient {
+                path: Some(self.path.clone()),
+                reason: "journal file moved backwards during live refresh".to_string(),
+            });
+        }
+        let mut tail = self.tail.clone();
+        let batch = tail.drain_new_offsets(&file, limit)?;
+        let entries = batch
+            .offsets
+            .into_iter()
+            .map(|offset| file.read_entry_ref(offset))
+            .collect::<Result<_>>()?;
+        Ok(FileDelta {
+            tail,
+            state,
+            modified: file.modified_at_open(),
+            entries,
+            exhausted: batch.exhausted,
+        })
+    }
 }
 
 pub(super) struct LiveSnapshot {
@@ -75,15 +157,13 @@ impl FileTailCursor {
         while next != 0 && remaining != 0 {
             current_array_offset = Some(next);
             let items = file.read_entry_array_items(next)?;
-            let used = usize::try_from(remaining)
-                .unwrap_or(usize::MAX)
-                .min(items.len());
+            let used = remaining.min(items.len() as u64) as usize;
             next_item_idx = used;
             for &entry_offset in &items[..used] {
                 validate_tail_entry_offset(file, entry_offset, last_entry_offset)?;
                 last_entry_offset = Some(entry_offset);
             }
-            remaining = remaining.saturating_sub(u64::try_from(used).unwrap_or(u64::MAX));
+            remaining -= used as u64;
             if remaining == 0 {
                 break;
             }
@@ -93,7 +173,7 @@ impl FileTailCursor {
             if steps > file.max_object_chain_steps() {
                 return Err(SdJournalError::LimitExceeded {
                     kind: LimitKind::ObjectChainSteps,
-                    limit: u64::try_from(file.max_object_chain_steps()).unwrap_or(u64::MAX),
+                    limit: file.max_object_chain_steps() as u64,
                 });
             }
         }

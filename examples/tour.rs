@@ -180,7 +180,7 @@ fn follow_unit(journal: &Journal, unit: &str, limit: usize) -> Result<(), Box<dy
     let mut filter = live.filter();
     filter.match_unit(unit);
     let subscription = live.subscribe(filter)?;
-    let engine = std::thread::spawn(move || live.run());
+    let engine = std::thread::Builder::new().spawn(move || live.run())?;
     let consumed = (|| -> Result<(), Box<dyn Error>> {
         for _ in 0..limit {
             let entry = subscription.recv()??;

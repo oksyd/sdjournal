@@ -78,11 +78,20 @@ pub(crate) fn hex_decode(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Check both the configured byte budget and the maximum Rust slice length.
+pub(crate) fn checked_byte_len(kind: LimitKind, limit: u64, size: u64) -> Result<usize> {
+    let limit = limit.min(isize::MAX as u64);
+    if size > limit {
+        return Err(SdJournalError::LimitExceeded { kind, limit });
+    }
+    Ok(size as usize)
+}
+
 pub(crate) fn ensure_limit_usize(kind: LimitKind, limit: usize, value: usize) -> Result<()> {
     if value > limit {
         return Err(SdJournalError::LimitExceeded {
             kind,
-            limit: u64::try_from(limit).unwrap_or(u64::MAX),
+            limit: limit as u64,
         });
     }
     Ok(())

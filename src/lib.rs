@@ -16,8 +16,8 @@
 //!
 //! # Feature Flags
 //!
-//! - `mmap` (default): allow memory mapping for journal file reads. Runtime use is controlled by
-//!   [`JournalConfig::mmap_policy`].
+//! - `mmap` (default): enable opt-in mapping of immutable files with [`MmapPolicy::Auto`].
+//!   The default runtime policy is [`MmapPolicy::Never`].
 //! - `lz4` (default): enable LZ4-compressed DATA payload decoding.
 //! - `zstd` (default): enable Zstandard-compressed DATA payload decoding.
 //! - `xz`: enable XZ-compressed DATA payload decoding.

@@ -19,12 +19,7 @@ pub(super) fn decompress_lz4(src: &[u8], max: usize) -> Result<Vec<u8>> {
         reason: "missing uncompressed size".to_string(),
     })?;
 
-    let size_usize = usize::try_from(size).map_err(|_| SdJournalError::LimitExceeded {
-        kind: LimitKind::DecompressedBytes,
-        limit: u64::try_from(max).unwrap_or(u64::MAX),
-    })?;
-    crate::util::ensure_limit_usize(LimitKind::DecompressedBytes, max, size_usize)?;
-
+    let size_usize = crate::util::checked_byte_len(LimitKind::DecompressedBytes, max as u64, size)?;
     let compressed = &src[8..];
     let output = lz4_flex::block::decompress(compressed, size_usize).map_err(|e| {
         SdJournalError::DecompressFailed {
@@ -76,7 +71,7 @@ pub(super) fn decompress_zstd(src: &[u8], max: usize) -> Result<Vec<u8>> {
 
         let (window_size, content_size) = zstd_frame_sizes(reader)?;
         let window_limit = max.max(DEFAULT_WORKING_SET_LIMIT);
-        if window_size > u64::try_from(window_limit).unwrap_or(u64::MAX) {
+        if window_size > window_limit as u64 {
             return Err(SdJournalError::DecompressFailed {
                 algo: CompressionAlgo::Zstd,
                 reason: format!(
@@ -108,7 +103,7 @@ pub(super) fn decompress_zstd(src: &[u8], max: usize) -> Result<Vec<u8>> {
                 if out.len().saturating_add(n) > max {
                     return Err(SdJournalError::LimitExceeded {
                         kind: LimitKind::DecompressedBytes,
-                        limit: u64::try_from(max).unwrap_or(u64::MAX),
+                        limit: max as u64,
                     });
                 }
                 out.extend_from_slice(&buf[..n]);
@@ -128,7 +123,7 @@ pub(super) fn decompress_zstd(src: &[u8], max: usize) -> Result<Vec<u8>> {
 
         if let Some(expected) = content_size {
             let produced = out.len() - frame_output_start;
-            if u64::try_from(produced).unwrap_or(u64::MAX) != expected {
+            if produced as u64 != expected {
                 return Err(SdJournalError::DecompressFailed {
                     algo: CompressionAlgo::Zstd,
                     reason: format!(
@@ -311,7 +306,7 @@ pub(super) fn decompress_xz(src: &[u8], max: usize) -> Result<Vec<u8>> {
         if remaining == 0 && produced != 0 {
             return Err(SdJournalError::LimitExceeded {
                 kind: LimitKind::DecompressedBytes,
-                limit: u64::try_from(max).unwrap_or(u64::MAX),
+                limit: max as u64,
             });
         }
         out.extend_from_slice(&output[..produced]);
@@ -385,6 +380,20 @@ mod tests {
             }
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[cfg(feature = "lz4")]
+    #[test]
+    fn lz4_rejects_sizes_exceeding_a_rust_slice_even_with_an_unbounded_config() {
+        let mut input = u64::MAX.to_le_bytes().to_vec();
+        input.push(0);
+        assert!(matches!(
+            decompress_lz4(&input, usize::MAX),
+            Err(SdJournalError::LimitExceeded {
+                kind: LimitKind::DecompressedBytes,
+                ..
+            })
+        ));
     }
 
     #[cfg(feature = "lz4")]

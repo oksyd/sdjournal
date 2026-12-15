@@ -360,7 +360,7 @@ fn insert_journal_candidate(
     if out.len() > config.max_journal_files {
         return Err(SdJournalError::LimitExceeded {
             kind: LimitKind::JournalFiles,
-            limit: u64::try_from(config.max_journal_files).unwrap_or(u64::MAX),
+            limit: config.max_journal_files as u64,
         });
     }
     Ok(())

@@ -1,26 +1,32 @@
-use crate::config::JournalConfig;
 use crate::cursor::{Cursor, SdJournalEntryKey, same_entry};
 use crate::entry::EntryRef;
-use crate::error::Result;
+use crate::error::{LimitKind, Result, SdJournalError};
 use crate::filter::Filter;
 use crate::journal::Journal;
 use crate::query::JournalIter;
 use std::collections::VecDeque;
 
-use super::{is_skippable_live_file_error, warn_live_file_error};
+struct ReplayBudget {
+    limit: usize,
+    remaining: usize,
+}
 
 pub(super) struct ReplayState {
     journal: Journal,
-    pub(super) remaining: Option<usize>,
+    budget: Option<ReplayBudget>,
     // Keep subscription state small while retaining the concrete iterator type.
     iter: Box<JournalIter>,
     buffered: VecDeque<EntryRef>,
-    exhausted: bool,
+    retry: bool,
 }
 
-pub(super) struct EntryBatch {
-    pub(super) entries: Vec<EntryRef>,
-    pub(super) exhausted: bool,
+pub(super) enum ReplayStep {
+    Batch {
+        entries: Vec<EntryRef>,
+        exhausted: bool,
+    },
+    Retry,
+    EntryError(SdJournalError),
 }
 
 impl ReplayState {
@@ -29,7 +35,6 @@ impl ReplayState {
         filter: &Filter,
         after_cursor: Option<Cursor>,
         since_realtime: Option<u64>,
-        config: &JournalConfig,
     ) -> Result<Self> {
         let mut query = journal.query_with_filter(filter.clone());
         if let Some(since) = since_realtime {
@@ -42,35 +47,80 @@ impl ReplayState {
         // batch's source may be vacuumed later without invalidating the remaining iterator.
         let iter = Box::new(query.into_iter()?);
         Ok(Self {
+            budget: journal
+                .inner
+                .config
+                .max_live_replay_entries
+                .map(|limit| ReplayBudget {
+                    limit,
+                    remaining: limit,
+                }),
             journal,
-            remaining: config.max_live_replay_entries,
             iter,
             buffered: VecDeque::new(),
-            exhausted: false,
+            retry: false,
         })
     }
 
-    pub(super) fn collect_batch(&mut self, limit: usize) -> Result<EntryBatch> {
-        while !self.exhausted && self.buffered.len() <= limit {
+    pub(super) fn collect_batch(&mut self, batch_size: usize) -> Result<ReplayStep> {
+        let limit = match &self.budget {
+            Some(ReplayBudget {
+                limit,
+                remaining: 0,
+            }) => {
+                return Err(SdJournalError::LimitExceeded {
+                    kind: LimitKind::LiveReplayEntries,
+                    limit: *limit as u64,
+                });
+            }
+            Some(budget) => batch_size.min(budget.remaining),
+            None => batch_size,
+        };
+
+        // A completed non-final batch always leaves one lookahead entry. Keep it and any
+        // partial batch across a retry so the restart cursor never skips an undelivered item.
+        if self.retry {
+            self.iter.resume_replay(self.buffered.back())?;
+        }
+        while self.buffered.len() <= limit {
             match self.iter.next() {
-                Some(Ok(entry)) => self.buffered.push_back(entry),
-                Some(Err(err)) if is_skippable_live_file_error(&err) => {
-                    warn_live_file_error("skipping live replay entry", &err);
+                Some(Ok(entry)) => {
+                    self.retry = false;
+                    self.buffered.push_back(entry);
                 }
-                // Retain already decoded entries if the caller handles this error and polls
-                // again. The buffer is bounded to one batch plus its lookahead entry.
-                Some(Err(err)) => return Err(err),
-                None => self.exhausted = true,
+                Some(Err(
+                    err @ (SdJournalError::Io { .. }
+                    | SdJournalError::Transient { .. }
+                    | SdJournalError::PermissionDenied { .. }),
+                )) => {
+                    if self.retry {
+                        return Err(err);
+                    }
+                    self.retry = true;
+                    return Ok(ReplayStep::Retry);
+                }
+                Some(Err(err)) => return Ok(ReplayStep::EntryError(err)),
+                None => break,
             }
         }
-        let entries = self
-            .buffered
-            .drain(..limit.min(self.buffered.len()))
-            .collect();
-        Ok(EntryBatch {
+        let count = limit.min(self.buffered.len());
+        if let Some(budget) = &mut self.budget {
+            budget.remaining -= count;
+        }
+        let entries = self.buffered.drain(..count).collect();
+        Ok(ReplayStep::Batch {
             entries,
-            exhausted: self.exhausted && self.buffered.is_empty(),
+            exhausted: self.buffered.is_empty(),
         })
+    }
+
+    // On a failed retry the buffer contains only the prefix preceding the failed read.
+    // A budget error, in contrast, leaves a lookahead item beyond the requested limit.
+    pub(super) fn take_undelivered(&mut self) -> Vec<EntryRef> {
+        if let Some(budget) = &self.budget {
+            self.buffered.truncate(budget.remaining);
+        }
+        std::mem::take(&mut self.buffered).into()
     }
 
     pub(super) fn contains_key(&self, key: SdJournalEntryKey) -> Result<bool> {

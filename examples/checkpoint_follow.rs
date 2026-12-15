@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let subscription = live.subscribe_with_options(options)?;
-    let engine = thread::spawn(move || live.run());
+    let engine = thread::Builder::new().spawn(move || live.run())?;
     let consumed = (|| -> Result<(), Box<dyn std::error::Error>> {
         loop {
             let entry = subscription.recv()??;
