@@ -26,31 +26,30 @@ jobs:
       matrix:
         target: [journal_open, cursor_parse]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust (nightly)
         run: |
           rustup toolchain install nightly --profile minimal --component llvm-tools-preview
 
-      - name: Restore Cargo cache
-        uses: actions/cache@v4
+      - name: Cache Cargo
+        uses: actions/cache@v6
         with:
           path: |
-            ~/.cargo/bin
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
             fuzz/target
-          key: cargo-${{ runner.os }}-nightly-fuzz-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'fuzz/Cargo.toml', 'fuzz/Cargo.lock', '.github/workflows/fuzz.yml') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-nightly-fuzz-
+          key: cargo-${{ runner.os }}-nightly-fuzz-${{ matrix.target }}-${{ hashFiles('fuzz/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-nightly-fuzz-${{ matrix.target }}-
 
       - name: Install cargo-fuzz
+        working-directory: ${{ runner.temp }}
         run: |
-          if ! command -v cargo-fuzz >/dev/null; then
-            cargo install cargo-fuzz --locked
-          fi
+          curl -fsSL --retry 3 -o fuzz.tgz https://github.com/rust-fuzz/cargo-fuzz/releases/download/0.13.2/cargo-fuzz-0.13.2-x86_64-unknown-linux-musl.tar.gz
+          echo 'b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c  fuzz.tgz' | sha256sum --check
+          tar --no-same-owner -xzf fuzz.tgz -C "$HOME/.cargo/bin" cargo-fuzz
 
       - name: Check locked fuzz dependencies
         run: cargo check --locked --manifest-path fuzz/Cargo.toml

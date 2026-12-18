@@ -5,8 +5,6 @@ on:
   push:
     branches:
       - main
-    tags:
-      - "*"
 
 permissions:
   contents: read
@@ -16,6 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_TERM_COLOR: always
   RUSTUP_TOOLCHAIN: "1.100.1"
 
@@ -24,7 +23,7 @@ jobs:
     name: checks
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust (1.100.1)
         run: |
@@ -32,31 +31,34 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Restore Cargo cache
-        uses: actions/cache@v4
+      - &cargo-cache
+        name: Cache Cargo
+        uses: actions/cache@v6
         with:
           path: |
-            ~/.cargo/bin
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
             fuzz/target
-          key: cargo-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'fuzz/Cargo.toml', 'fuzz/Cargo.lock', '.github/workflows/ci.yml') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
+          key: cargo-${{ github.job }}-${{ env.CACHE_OS || runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock') }}
+          restore-keys: cargo-${{ github.job }}-${{ env.CACHE_OS || runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
 
       - name: Install CI tools
+        working-directory: ${{ runner.temp }}
         run: |
-          if ! command -v just >/dev/null; then
-            cargo install just --locked
-          fi
-          if ! command -v cargo-nextest >/dev/null; then
-            cargo install cargo-nextest --locked
-          fi
-          if ! command -v cargo-audit >/dev/null; then
-            cargo install cargo-audit --locked
-          fi
+          curl -fsSL --retry 3 --parallel --fail-early \
+            -o just.tgz https://github.com/casey/just/releases/download/1.59.0/just-1.59.0-x86_64-unknown-linux-musl.tar.gz \
+            -o nextest.tgz https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-musl.tar.gz \
+            -o audit.tgz https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz
+          sha256sum --check <<'EOF'
+          409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e  just.tgz
+          20e8811cceb5e48aadaec635b5f8429933d358ab701891f2eebb31a8e1c080a1  nextest.tgz
+          4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  audit.tgz
+          EOF
+          tar --no-same-owner -xzf just.tgz -C "$HOME/.cargo/bin" just
+          tar --no-same-owner -xzf nextest.tgz -C "$HOME/.cargo/bin" cargo-nextest
+          tar --no-same-owner -xzf audit.tgz -C "$HOME/.cargo/bin" --strip-components=1 --wildcards '*/cargo-audit'
 
       - name: Print systemd version
         run: systemd --version
@@ -71,25 +73,13 @@ jobs:
     name: features
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust (1.100.1)
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
 
-      - name: Restore Cargo cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-            fuzz/target
-          key: cargo-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'fuzz/Cargo.toml', 'fuzz/Cargo.lock', '.github/workflows/ci.yml') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
+      - *cargo-cache
 
       - name: Check and test each optional feature in isolation
         run: |
@@ -108,23 +98,13 @@ jobs:
     name: offline (macos-26)
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust (1.100.1)
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 
-      - name: Restore Cargo cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: cargo-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
+      - *cargo-cache
 
       - name: cargo check (all features)
         run: cargo check --locked --all-features --all-targets
@@ -142,27 +122,16 @@ jobs:
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04]
     env:
+      CACHE_OS: ${{ matrix.os }}
       SDJOURNAL_TEST_USE_SUDO: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust (1.100.1)
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 
-      - name: Restore Cargo cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-            fuzz/target
-          key: cargo-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'fuzz/Cargo.toml', 'fuzz/Cargo.lock', '.github/workflows/ci.yml') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
+      - *cargo-cache
 
       - name: Print systemd version
         run: systemd --version
