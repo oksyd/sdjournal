@@ -1,8 +1,18 @@
+## [0.1.27] - 2026-12-18
+
+### ⚙️ Miscellaneous Tasks
+
+- *(ci)* Update
+- *(ci)* Update
 ## [0.1.26] - 2026-12-18
 
 ### 🚀 Features
 
 - Allow skipping oversized journal entries
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* 0.1.26
 ## [0.1.25] - 2026-12-15
 
 ### 🐛 Bug Fixes

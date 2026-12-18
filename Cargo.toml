@@ -1,6 +1,6 @@
 [package]
 name = "sdjournal"
-version = "0.1.26"
+version = "0.1.27"
 description = "Pure Rust systemd journal reader and query engine"
 documentation = "https://docs.rs/sdjournal"
 repository = "https://github.com/oksyd/sdjournal"
