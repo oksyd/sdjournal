@@ -23,7 +23,8 @@ pub(super) struct FileDelta {
     tail: FileTailCursor,
     state: LiveFileState,
     modified: Option<SystemTime>,
-    pub(super) entries: VecDeque<EntryRef>,
+    entries: VecDeque<EntryRef>,
+    pub(super) consumed: usize,
     pub(super) exhausted: bool,
 }
 
@@ -85,16 +86,19 @@ impl TrackedFile {
         }
         let mut tail = self.tail.clone();
         let batch = tail.drain_new_offsets(&file, limit)?;
+        // Skipped entries advance the checkpoint and consume batch capacity.
+        let consumed = batch.offsets.len();
         let entries = batch
             .offsets
             .into_iter()
-            .map(|offset| file.read_entry_ref(offset))
+            .filter_map(|offset| file.read_entry_ref(offset).transpose())
             .collect::<Result<_>>()?;
         Ok(FileDelta {
             tail,
             state,
             modified: file.modified_at_open(),
             entries,
+            consumed,
             exhausted: batch.exhausted,
         })
     }

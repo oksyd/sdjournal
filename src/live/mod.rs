@@ -158,6 +158,9 @@ enum SendOutcome {
 /// Live delivery is bounded per cycle by [`JournalConfig::live_channel_capacity`] and
 /// [`JournalConfig::max_live_batch_entries`]. Historical replay can also have a configured total
 /// cap through [`JournalConfig::max_live_replay_entries`].
+/// [`JournalConfig::oversized_entry_policy`] applies to replay and new entries for all
+/// subscriptions. With [`crate::OversizedEntryPolicy::Skip`], a poll can advance the
+/// checkpoint without delivering any entries.
 /// The default queue-full behavior is [`LiveQueueFullPolicy::Block`], which applies backpressure
 /// instead of silently dropping entries.
 /// Logical copies across different journal files are deduplicated within a bounded recent-entry
@@ -756,23 +759,23 @@ impl LiveJournal {
             .collect();
         let mut rebuilt = Vec::with_capacity(snapshot.len());
         let mut sources = Vec::new();
-        let mut pending_count = 0usize;
+        let mut consumed = 0usize;
         let mut unfinished_paths = Vec::new();
         let mut skipped_file = !deferred_paths.is_empty();
 
         for mut tracked in snapshot {
             let identity = (tracked.file_id, tracked.seqnum_id);
             tracked.resume_from(old_by_identity.remove(&identity));
-            let remaining = self.config.max_live_batch_entries - pending_count;
+            let remaining = self.config.max_live_batch_entries - consumed;
             if remaining == 0 {
                 deferred_paths.push(tracked.path.clone());
             } else if let Some(delta) = tracked.read_delta(&self.config, remaining)? {
                 if !delta.exhausted {
                     unfinished_paths.push(tracked.path.clone());
                 }
+                consumed += delta.consumed;
                 let entries = delta.commit(&mut tracked);
                 if !entries.is_empty() {
-                    pending_count += entries.len();
                     sources.push(entries);
                 }
             } else {
@@ -799,7 +802,7 @@ impl LiveJournal {
         }
 
         self.retry_backoff_requested =
-            (skipped_file || !discovery.missing_roots.is_empty()) && pending_count == 0;
+            (skipped_file || !discovery.missing_roots.is_empty()) && consumed == 0;
         self.tracked_files = rebuilt;
         self.path_index = self
             .tracked_files
@@ -829,7 +832,7 @@ impl LiveJournal {
 
     fn try_dispatch_modified_paths(&mut self, paths: &[PathBuf]) -> Result<usize> {
         let mut refreshed_files = Vec::new();
-        let mut pending_count = 0usize;
+        let mut consumed = 0usize;
         let mut deferred_paths = Vec::new();
         let mut needs_topology_refresh = false;
 
@@ -842,15 +845,15 @@ impl LiveJournal {
                 continue;
             };
 
-            let remaining = self.config.max_live_batch_entries - pending_count;
+            let remaining = self.config.max_live_batch_entries - consumed;
             let Some(delta) = self.tracked_files[idx].read_delta(&self.config, remaining)? else {
                 needs_topology_refresh = true;
                 break;
             };
-            pending_count += delta.entries.len();
+            consumed += delta.consumed;
             let exhausted = delta.exhausted;
             refreshed_files.push((idx, delta));
-            if pending_count == self.config.max_live_batch_entries {
+            if consumed == self.config.max_live_batch_entries {
                 deferred_paths.extend_from_slice(&paths[pos + 1..]);
                 if !exhausted {
                     deferred_paths.push(path.clone());
@@ -859,7 +862,7 @@ impl LiveJournal {
             }
         }
 
-        if needs_topology_refresh && pending_count == 0 {
+        if needs_topology_refresh && consumed == 0 {
             return self.refresh_topology_and_dispatch();
         }
 

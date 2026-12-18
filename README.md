@@ -16,7 +16,7 @@ files directly, without `libsystemd` or `journalctl`.
 - **Flexible queries** — field and unit filters, AND/OR conditions, time bounds, and reverse iteration.
 - **Cursor checkpoints** — stable ordering across journal files and resume from native systemd cursors.
 - **Live subscriptions** — share one reader across consumers, with bounded queues and optional Tokio integration.
-- **Resource controls** — configurable parsing limits, open-file limits, and optional memory mapping.
+- **Resource controls** — configurable parsing and open-file limits, optional memory mapping, and `OversizedEntryPolicy::Skip`.
 - **Compression and verification** — LZ4, Zstandard, and XZ decoding; optional Forward Secure Sealing verification.
 
 ## Quick start

@@ -1,13 +1,165 @@
 mod support;
 
-use sdjournal::SdJournalError;
-use sdjournal::{Cursor, Journal, MmapPolicy};
+use sdjournal::{
+    Cursor, Journal, JournalConfig, LimitKind, MmapPolicy, OversizedEntryPolicy, SdJournalError,
+};
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use support::synthetic_journal::{
     SyntheticJournalFile, synthetic_message, synthetic_realtime_usec, write_synthetic_journal_file,
 };
+
+#[test]
+fn skip_oversized_entries_preserves_query_limits_indexes_and_cursors() {
+    // The unit appears in four fields. Only their sum exceeds the limit for the shorter unit.
+    let combined = "a".repeat(320);
+    let large = "b".repeat(1024);
+    let layout = SyntheticJournalFile::new(&["first", &combined, &large, "last"]);
+    let cursor = Journal::open_dir(layout.root())
+        .unwrap()
+        .query()
+        .collect_owned()
+        .unwrap()[1]
+        .cursor();
+    let config = JournalConfig {
+        max_object_size_bytes: 1024,
+        ..Default::default()
+    };
+    let strict = Journal::open_dir_with_config(layout.root(), config.clone()).unwrap();
+    let mut items = strict.query().iter().unwrap();
+    assert_eq!(items.next().unwrap().unwrap().seqnum(), 1);
+    for _ in 0..2 {
+        assert!(matches!(
+            items.next(),
+            Some(Err(SdJournalError::LimitExceeded {
+                kind: LimitKind::ObjectSizeBytes,
+                limit: 1024
+            }))
+        ));
+    }
+    assert_eq!(items.next().unwrap().unwrap().seqnum(), 4);
+
+    // OFFLINE exact matches use DATA hash chains, including unrelated oversized DATA objects.
+    let path = layout.root().join("synthetic.journal");
+    for state in [1, 0] {
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[16] = state;
+        fs::write(&path, bytes).unwrap();
+        let journal = Journal::open_dir_with_config(
+            layout.root(),
+            JournalConfig {
+                oversized_entry_policy: OversizedEntryPolicy::Skip,
+                ..config.clone()
+            },
+        )
+        .unwrap();
+        for reverse in [false, true] {
+            let mut query = journal.query();
+            query
+                .match_exact("SYSLOG_IDENTIFIER", b"synthetic-7")
+                .reverse(reverse);
+            let ids: Vec<_> = query
+                .collect_owned_limited(2)
+                .unwrap()
+                .iter()
+                .map(|e| e.seqnum())
+                .collect();
+            assert_eq!(ids, if reverse { [4, 1] } else { [1, 4] });
+            let resumed = journal
+                .seek_cursor(&cursor)
+                .reverse(reverse)
+                .collect_owned()
+                .unwrap();
+            assert_eq!(resumed.len(), 1);
+            assert_eq!(resumed[0].seqnum(), 4);
+        }
+        assert!(
+            journal
+                .query()
+                .match_unit(&large)
+                .collect_owned()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[cfg(feature = "lz4")]
+#[test]
+fn decompressed_limit_skips_only_the_oversized_physical_copy() {
+    let unit = "a".repeat(128);
+    let layout = SyntheticJournalFile::new(&[&unit; 3]);
+    let path = layout.root().join("synthetic.journal");
+    let original = fs::read(&path).unwrap();
+    let mut bytes = original.clone();
+    bytes[16] = 0;
+    bytes[12] |= 2;
+    // Compress only the middle _SYSTEMD_UNIT. All three share the same hash and plaintext.
+    let array = read_u64(&bytes, 176) as usize;
+    let entry = read_u64(&bytes, array + 32) as usize;
+    let data = read_u64(&bytes, entry + 64) as usize;
+    let size = read_u64(&bytes, data + 8) as usize;
+    let raw = &original[data + 64..data + size];
+    let compressed = lz4_flex::block::compress(raw);
+    assert!(72 + compressed.len() <= size);
+    bytes[data + 1] = 2;
+    write_u64(&mut bytes, data + 8, (72 + compressed.len()) as u64);
+    write_u64(&mut bytes, data + 64, raw.len() as u64);
+    bytes[data + 72..data + 72 + compressed.len()].copy_from_slice(&compressed);
+    fs::write(&path, bytes).unwrap();
+
+    let config = JournalConfig {
+        max_decompressed_bytes: raw.len() - 1,
+        ..Default::default()
+    };
+    let strict = Journal::open_dir_with_config(layout.root(), config.clone()).unwrap();
+    assert!(matches!(
+        strict.query().collect_owned(),
+        Err(SdJournalError::LimitExceeded {
+            kind: LimitKind::DecompressedBytes,
+            ..
+        })
+    ));
+    let config = JournalConfig {
+        oversized_entry_policy: OversizedEntryPolicy::Skip,
+        ..config
+    };
+    let journal = Journal::open_dir_with_config(layout.root(), config.clone()).unwrap();
+    for indexed in [false, true] {
+        let mut query = journal.query();
+        if indexed {
+            query.match_exact("_SYSTEMD_UNIT", unit.as_bytes());
+        }
+        let ids: Vec<_> = query.iter().unwrap().map(|e| e.unwrap().seqnum()).collect();
+        assert_eq!(ids, [1, 3]);
+    }
+
+    let copy = layout.root().join("z-copy.journal");
+    fs::write(&copy, original).unwrap();
+    patch_file_id(&copy, [0xff; 16]);
+    let journal = Journal::open_dir_with_config(
+        layout.root(),
+        JournalConfig {
+            max_open_files: 1,
+            ..config
+        },
+    )
+    .unwrap();
+    let entries = journal.query().collect_owned().unwrap();
+    assert_eq!(entries.len(), 3);
+    let cursor = entries[1].cursor();
+    for reverse in [false, true] {
+        let mut query = journal.seek_cursor(&cursor);
+        let ids: Vec<_> = query
+            .reverse(reverse)
+            .iter()
+            .unwrap()
+            .map(|e| e.unwrap().seqnum())
+            .collect();
+        assert_eq!(ids, if reverse { [3, 2] } else { [2, 3] });
+    }
+}
 
 #[test]
 fn user_supplied_journal_dir_supports_query_and_cursor_resume() {

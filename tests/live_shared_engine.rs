@@ -1,8 +1,8 @@
 mod support;
 
 use sdjournal::{
-    Journal, JournalConfig, LiveJournal, LiveQueueFullPolicy, LiveSubscription, MmapPolicy,
-    SubscriptionOptions,
+    Journal, JournalConfig, LimitKind, LiveJournal, LiveQueueFullPolicy, LiveSubscription,
+    MmapPolicy, OversizedEntryPolicy, SdJournalError, SubscriptionOptions,
 };
 use std::fs;
 use std::path::Path;
@@ -14,6 +14,106 @@ use std::time::{Duration, Instant};
 use support::synthetic_journal::{
     SyntheticJournalFile, synthetic_message, write_synthetic_journal_file,
 };
+
+#[test]
+fn live_skips_oversized_entries_across_replay_and_append_batches() {
+    let large = "x".repeat(1024);
+    for batch_size in [1, 4] {
+        let layout = SyntheticJournalFile::new(&["first", &large, "second"]);
+        let config = JournalConfig {
+            oversized_entry_policy: OversizedEntryPolicy::Skip,
+            max_object_size_bytes: 1024,
+            max_live_batch_entries: batch_size,
+            max_live_replay_entries: Some(2),
+            ..live_test_config()
+        };
+        let journal = Journal::open_dir_with_config(layout.root(), config).unwrap();
+        let mut live = journal.live().unwrap();
+        let mut options = SubscriptionOptions::new(live.filter());
+        options.since_realtime(0);
+        let replay = live.subscribe_with_options(options).unwrap();
+        let future = live.subscribe(live.filter()).unwrap();
+        assert_eq!(poll_until_delivered(&mut live, 2), 2);
+        assert_eq!(recv_ready(&replay).seqnum(), 1);
+        assert_eq!(recv_ready(&replay).seqnum(), 3);
+        assert_subscription_empty(&future);
+
+        layout.rewrite(&["first", &large, "second", &large, "third", &large]);
+        assert_eq!(poll_until_delivered(&mut live, 2), 2);
+        for sub in [&replay, &future] {
+            assert_eq!(recv_ready(sub).seqnum(), 5);
+            assert_subscription_empty(sub);
+        }
+        assert_eq!(live.poll_once().unwrap(), 0);
+        layout.rewrite(&["first", &large, "second", &large, "third", &large, "fourth"]);
+        assert_eq!(poll_until_delivered(&mut live, 2), 2);
+        for sub in [&replay, &future] {
+            assert_eq!(recv_ready(sub).seqnum(), 7);
+            assert_subscription_empty(sub);
+        }
+    }
+}
+
+#[test]
+fn skipped_entries_consume_the_live_batch_budget_across_files() {
+    for new_file in [false, true] {
+        let layout = SyntheticJournalFile::new(&["first"]);
+        let later = layout.root().join("z-later.journal");
+        if !new_file {
+            write_synthetic_journal_file(&later, &["initial"], 9);
+        }
+        let config = JournalConfig {
+            oversized_entry_policy: OversizedEntryPolicy::Skip,
+            max_object_size_bytes: 1024,
+            max_live_batch_entries: 1,
+            ..live_test_config()
+        };
+        let mut live = LiveJournal::open_dir_with_config(layout.root(), config).unwrap();
+        let sub = live.subscribe(live.filter()).unwrap();
+        assert_eq!(live.poll_once().unwrap(), 0);
+
+        layout.rewrite(&["first", &"x".repeat(1024), "last"]);
+        let units: &[&str] = if new_file {
+            &["other"]
+        } else {
+            &["initial", "other"]
+        };
+        write_synthetic_journal_file(&later, units, 9);
+        // The first poll consumes just the oversized entry. The next file gets its turn
+        // before the first file resumes, even if a rescan discovered it.
+        assert_eq!(live.poll_once().unwrap(), 0);
+        assert_subscription_empty(&sub);
+        for unit in ["other", "last"] {
+            assert_eq!(live.poll_once().unwrap(), 1);
+            assert_eq!(field(&recv_ready(&sub), "UNIT"), unit);
+        }
+    }
+}
+
+#[test]
+fn live_reports_oversized_appends_without_advancing_by_default() {
+    let layout = SyntheticJournalFile::new(&["first"]);
+    let mut live = LiveJournal::open_dir_with_config(
+        layout.root(),
+        JournalConfig {
+            max_object_size_bytes: 1024,
+            ..live_test_config()
+        },
+    )
+    .unwrap();
+    let sub = live.subscribe(live.filter()).unwrap();
+    layout.rewrite(&["first", &"x".repeat(1024), "last"]);
+    for _ in 0..2 {
+        assert!(matches!(
+            live.poll_once(),
+            Err(SdJournalError::LimitExceeded {
+                kind: LimitKind::ObjectSizeBytes,
+                limit: 1024
+            })
+        ));
+    }
+    assert_subscription_empty(&sub);
+}
 
 #[test]
 fn compound_filters_agree_between_historical_replay_and_live_delivery() {

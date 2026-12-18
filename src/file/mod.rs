@@ -3,9 +3,9 @@ mod entries;
 mod index;
 mod iter;
 
-use crate::config::JournalConfig;
 #[cfg(feature = "mmap")]
 use crate::config::MmapPolicy;
+use crate::config::{JournalConfig, OversizedEntryPolicy};
 use crate::error::{LimitKind, Result, SdJournalError};
 use crate::format::{HEADER_SIZE_MIN, Header, ObjectHeader, STATE_ARCHIVED};
 #[cfg(feature = "mmap")]
@@ -303,12 +303,60 @@ impl JournalFile {
 
     pub(crate) fn read_object(&self, offset: u64, size: u64) -> Result<ByteBuf> {
         self.validate_object_offset(offset)?;
-        let len = checked_byte_len(
+        self.read_bytes(offset, self.object_len(size)?)
+    }
+
+    fn object_len(&self, size: u64) -> Result<usize> {
+        checked_byte_len(
             LimitKind::ObjectSizeBytes,
             self.inner.config.max_object_size_bytes,
             size,
-        )?;
-        self.read_bytes(offset, len)
+        )
+    }
+
+    // Oversized ENTRY and DATA prefixes still carry cursor keys and hash-chain links.
+    // In skip mode defer the byte limit to payload decoding, but always check file bounds.
+    fn validate_entry_object(&self, name: &str, offset: u64, size: u64) -> Result<()> {
+        if self.inner.config.oversized_entry_policy == OversizedEntryPolicy::Error {
+            self.object_len(size)?;
+        }
+        let end = offset.checked_add(size).ok_or_else(|| {
+            self.metadata_error(Some(offset), format!("{name} object range overflow"))
+        })?;
+        if end > self.inner.used_size {
+            return Err(self.metadata_error(
+                Some(offset),
+                format!(
+                    "{name} object extends beyond used journal data (end={end}, used_size={})",
+                    self.inner.used_size
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    // Only call at a single ENTRY or DATA payload boundary. Index objects can report
+    // the same limit kinds, but skipping those could hide an entire file.
+    fn apply_entry_policy<T>(&self, offset: u64, result: Result<T>) -> Result<Option<T>> {
+        if self.inner.config.oversized_entry_policy == OversizedEntryPolicy::Skip
+            && let Err(SdJournalError::LimitExceeded { kind, limit }) = &result
+            && matches!(
+                kind,
+                LimitKind::ObjectSizeBytes | LimitKind::DecompressedBytes
+            )
+        {
+            #[cfg(feature = "tracing")]
+            tracing::warn!(
+                path = %self.path().display(),
+                offset,
+                kind = %kind,
+                limit,
+                "skipping oversized journal payload"
+            );
+            let _ = (offset, limit);
+            return Ok(None);
+        }
+        result.map(Some)
     }
 
     pub(crate) fn validate_object_offset(&self, offset: u64) -> Result<()> {

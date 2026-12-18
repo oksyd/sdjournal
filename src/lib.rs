@@ -111,7 +111,7 @@ mod reader;
 mod seal;
 mod util;
 
-pub use crate::config::{JournalConfig, LiveQueueFullPolicy, MmapPolicy};
+pub use crate::config::{JournalConfig, LiveQueueFullPolicy, MmapPolicy, OversizedEntryPolicy};
 pub use crate::cursor::Cursor;
 pub use crate::entry::{EntryOwned, EntryRef, LiveEntry};
 pub use crate::error::{CompressionAlgo, LimitKind, Result, SdJournalError};

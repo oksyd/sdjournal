@@ -7,7 +7,7 @@ use crate::format::{
     compression_from_object_flags,
 };
 use crate::reader::ByteBuf;
-use crate::util::{checked_add_u64, checked_byte_len, read_u64_le};
+use crate::util::{checked_add_u64, read_u64_le};
 
 #[derive(Debug, Clone, Copy)]
 struct HashItem {
@@ -23,7 +23,7 @@ struct DataObjectMeta {
     entry_array_offset: u64,
     n_entries: u64,
     flags: u8,
-    size: usize,
+    size: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -148,15 +148,16 @@ impl JournalFile {
             }
 
             let meta = self.read_data_object_meta(current)?;
-            if meta.hash == want_hash {
-                let have_payload = self.read_data_payload_bytes(current, &meta)?;
-                if have_payload.as_slice() == payload {
-                    out.push(DataObjectRef {
-                        entry_offset: meta.entry_offset,
-                        entry_array_offset: meta.entry_array_offset,
-                        n_entries: meta.n_entries,
-                    });
-                }
+            if meta.hash == want_hash
+                && let Some(candidate) =
+                    self.apply_entry_policy(current, self.read_data_payload_bytes(current, &meta))?
+                && candidate.as_slice() == payload
+            {
+                out.push(DataObjectRef {
+                    entry_offset: meta.entry_offset,
+                    entry_array_offset: meta.entry_array_offset,
+                    n_entries: meta.n_entries,
+                });
             }
 
             last = current;
@@ -245,23 +246,7 @@ impl JournalFile {
                 reason: format!("DATA object too small: {}", oh.size),
             });
         }
-        let size = checked_byte_len(
-            LimitKind::ObjectSizeBytes,
-            self.inner.config.max_object_size_bytes,
-            oh.size,
-        )?;
-        let end = offset
-            .checked_add(oh.size)
-            .ok_or_else(|| self.metadata_error(Some(offset), "DATA object range overflow"))?;
-        if end > self.inner.used_size {
-            return Err(self.metadata_error(
-                Some(offset),
-                format!(
-                    "DATA object extends beyond used journal data (end={end}, used_size={})",
-                    self.inner.used_size
-                ),
-            ));
-        }
+        self.validate_entry_object("DATA", offset, oh.size)?;
 
         let buf = self.read_bytes(offset, min_size)?;
         let buf = buf.as_slice();
@@ -299,34 +284,38 @@ impl JournalFile {
             entry_array_offset,
             n_entries,
             flags: oh.flags,
-            size,
+            size: oh.size,
         })
     }
 
     fn read_data_payload_bytes(&self, offset: u64, meta: &DataObjectMeta) -> Result<ByteBuf> {
-        // Metadata parsing has already checked the size, committed bounds, and complete prefix.
+        // Validate the fixed header even if the payload will be skipped.
+        let compression = compression_from_object_flags(meta.flags)?;
+        if let Some(algo) = compression {
+            let (flag, name) = match algo {
+                CompressionAlgo::Xz => (HEADER_INCOMPATIBLE_COMPRESSED_XZ, "XZ"),
+                CompressionAlgo::Lz4 => (HEADER_INCOMPATIBLE_COMPRESSED_LZ4, "LZ4"),
+                CompressionAlgo::Zstd => (HEADER_INCOMPATIBLE_COMPRESSED_ZSTD, "ZSTD"),
+            };
+            if self.inner.header.incompatible_flags & flag == 0 {
+                return Err(SdJournalError::Corrupt {
+                    path: Some(self.inner.path.clone()),
+                    offset: Some(offset),
+                    reason: format!(
+                        "DATA has {name} flag but file header missing incompatible flag"
+                    ),
+                });
+            }
+        }
+
         let prefix = self.data_header_size();
-        let payload_len = meta.size - prefix;
+        let payload_len = self.object_len(meta.size)? - prefix;
         let payload_offset = checked_add_u64(offset, prefix as u64, "DATA payload offset")?;
         let payload = self.read_bytes(payload_offset, payload_len)?;
 
-        let payload = match compression_from_object_flags(meta.flags)? {
+        let payload = match compression {
             None => payload,
             Some(algo) => {
-                let (flag, name) = match algo {
-                    CompressionAlgo::Xz => (HEADER_INCOMPATIBLE_COMPRESSED_XZ, "XZ"),
-                    CompressionAlgo::Lz4 => (HEADER_INCOMPATIBLE_COMPRESSED_LZ4, "LZ4"),
-                    CompressionAlgo::Zstd => (HEADER_INCOMPATIBLE_COMPRESSED_ZSTD, "ZSTD"),
-                };
-                if self.inner.header.incompatible_flags & flag == 0 {
-                    return Err(SdJournalError::Corrupt {
-                        path: Some(self.inner.path.clone()),
-                        offset: Some(offset),
-                        reason: format!(
-                            "DATA has {name} flag but file header missing incompatible flag"
-                        ),
-                    });
-                }
                 let max = self.inner.config.max_decompressed_bytes;
                 let decoded = match algo {
                     CompressionAlgo::Xz => decompress_xz(payload.as_slice(), max)?,

@@ -18,6 +18,37 @@ pub enum MmapPolicy {
     Never,
 }
 
+/// How to handle an entry that exceeds a byte limit during a query, replay, or live read.
+///
+/// ```no_run
+/// use sdjournal::{Journal, JournalConfig, OversizedEntryPolicy};
+///
+/// let config = JournalConfig {
+///     oversized_entry_policy: OversizedEntryPolicy::Skip,
+///     ..Default::default()
+/// };
+/// let journal = Journal::open_dir_with_config("/var/log/journal", config)?;
+/// let entries = journal.query().collect_owned_limited(100)?;
+/// # Ok::<(), sdjournal::SdJournalError>(())
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OversizedEntryPolicy {
+    /// Report [`crate::SdJournalError::LimitExceeded`] to the caller.
+    #[default]
+    Error,
+
+    /// Omit the entire entry and continue reading without raising the configured limits.
+    ///
+    /// This applies to ENTRY and DATA objects, the combined field payloads of one entry,
+    /// and decompressed DATA payloads. Index and traversal limits, field counts, field name
+    /// lengths, and other errors retain their usual behavior.
+    ///
+    /// Skipped entries do not count toward query or replay result limits. Live reads advance
+    /// past them even when an entire batch is skipped. Enable `tracing` for diagnostics.
+    Skip,
+}
+
 /// Behavior when a live subscription queue is full.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,13 +83,17 @@ pub enum LiveQueueFullPolicy {
 pub struct JournalConfig {
     /// Maximum object size accepted from the journal file.
     ///
-    /// This bounds allocation when reading ENTRY, DATA, and related objects.
+    /// This also bounds the total decoded field payload size of a single entry.
     pub max_object_size_bytes: u64,
 
     /// Maximum bytes allowed after decompressing a DATA payload.
     ///
     /// This protects callers from compressed payloads that expand unexpectedly.
     pub max_decompressed_bytes: usize,
+
+    /// Policy for entries exceeding [`Self::max_object_size_bytes`] or
+    /// [`Self::max_decompressed_bytes`]. Defaults to [`OversizedEntryPolicy::Error`].
+    pub oversized_entry_policy: OversizedEntryPolicy,
 
     /// Maximum length of a field name.
     ///
@@ -124,6 +159,7 @@ pub struct JournalConfig {
     ///
     /// Replay, topology refresh, and modified-file reads are split across multiple
     /// [`crate::LiveJournal::poll_once`] cycles when more entries remain.
+    /// Newly appended entries count against this batch size even when skipped.
     /// Historical filtering may inspect additional entries to find matches, including a
     /// lookahead entry. This is a batch-size limit, not a CPU-time or I/O-operation budget.
     pub max_live_batch_entries: usize,
@@ -151,6 +187,7 @@ impl Default for JournalConfig {
         Self {
             max_object_size_bytes: 16 * 1024 * 1024,
             max_decompressed_bytes: 1024 * 1024,
+            oversized_entry_policy: OversizedEntryPolicy::Error,
             max_field_name_len: 128,
             max_fields_per_entry: 256,
             max_journal_files: 1024,
@@ -179,6 +216,7 @@ mod tests {
 
         assert_eq!(cfg.max_object_size_bytes, 16 * 1024 * 1024);
         assert_eq!(cfg.max_decompressed_bytes, 1024 * 1024);
+        assert_eq!(cfg.oversized_entry_policy, OversizedEntryPolicy::Error);
         assert_eq!(cfg.max_field_name_len, 128);
         assert_eq!(cfg.max_fields_per_entry, 256);
         assert_eq!(cfg.max_journal_files, 1024);

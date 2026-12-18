@@ -214,6 +214,8 @@ impl JournalQuery {
     ///
     /// An entry error does not inherently exhaust the iterator. Callers may continue to read
     /// later entries from sources whose metadata or indexes still allow traversal.
+    /// Set [`crate::JournalConfig::oversized_entry_policy`] to [`crate::OversizedEntryPolicy::Skip`]
+    /// to omit oversized entries from both iteration and collection.
     ///
     /// The iterator yields [`EntryRef`] values, which borrow or share underlying journal storage
     /// when possible. Convert entries with [`EntryRef::to_owned`] if they must outlive the

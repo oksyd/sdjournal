@@ -1,9 +1,110 @@
 #[allow(dead_code)]
 mod support;
 
-use sdjournal::{Journal, JournalConfig, LimitKind, MmapPolicy, SdJournalError};
+use sdjournal::{
+    Journal, JournalConfig, LimitKind, MmapPolicy, OversizedEntryPolicy, SdJournalError,
+};
 use std::fs;
 use support::synthetic_journal::{SyntheticJournalFile, write_synthetic_journal_file};
+
+#[test]
+fn skipping_oversized_entries_preserves_index_and_field_limits() {
+    let layout = SyntheticJournalFile::new(&["a", "b"]);
+    for (max_bytes, max_fields, max_name, expected) in [
+        (512, 6, 19, LimitKind::ObjectSizeBytes), // ENTRY_ARRAY is 536 bytes.
+        (1024, 5, 19, LimitKind::FieldsPerEntry),
+        (1024, 6, 12, LimitKind::FieldNameLen),
+    ] {
+        let journal = Journal::open_dir_with_config(
+            layout.root(),
+            JournalConfig {
+                oversized_entry_policy: OversizedEntryPolicy::Skip,
+                max_object_size_bytes: max_bytes,
+                max_fields_per_entry: max_fields,
+                max_field_name_len: max_name,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(journal.query().collect_owned(),
+            Err(SdJournalError::LimitExceeded { kind, .. }) if kind == expected
+        ));
+    }
+}
+
+#[test]
+fn skip_mode_still_validates_oversized_data_headers() {
+    let layout = SyntheticJournalFile::new(&["x".repeat(1024)]);
+    let path = layout.root().join("synthetic.journal");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[16] = 0;
+    let array = u64::from_le_bytes(bytes[176..184].try_into().unwrap()) as usize;
+    let entry = u64::from_le_bytes(bytes[array + 24..array + 32].try_into().unwrap()) as usize;
+    let data = u64::from_le_bytes(bytes[entry + 64..entry + 72].try_into().unwrap()) as usize;
+    let config = JournalConfig {
+        max_object_size_bytes: 1024,
+        oversized_entry_policy: OversizedEntryPolicy::Skip,
+        ..Default::default()
+    };
+    let check = |bytes: &[u8]| {
+        fs::write(&path, bytes).unwrap();
+        let journal = Journal::open_dir_with_config(layout.root(), config.clone()).unwrap();
+        assert!(matches!(
+            journal.query().collect_owned(),
+            Err(SdJournalError::Corrupt { offset: Some(offset), .. }) if offset == data as u64
+        ));
+    };
+    bytes[data + 1] = 2; // The file header does not declare LZ4.
+    check(&bytes);
+    bytes[data + 1] = 0;
+    bytes[data + 8..data + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+    check(&bytes);
+}
+
+#[test]
+fn oversized_entry_headers_remain_usable_for_cursor_and_tail_positions() {
+    let layout = SyntheticJournalFile::new(&["a"]);
+    let path = layout.root().join("synthetic.journal");
+    let mut bytes = fs::read(&path).unwrap();
+    let array = u64::from_le_bytes(bytes[176..184].try_into().unwrap()) as usize;
+    // Keep one array slot so the 160-byte ENTRY is the only oversized object.
+    bytes[array + 8..array + 16].copy_from_slice(&32u64.to_le_bytes());
+    fs::write(path, bytes).unwrap();
+    let cursor = Journal::open_dir(layout.root())
+        .unwrap()
+        .query()
+        .collect_owned()
+        .unwrap()[0]
+        .cursor();
+    let config = JournalConfig {
+        max_object_size_bytes: 159,
+        ..Default::default()
+    };
+    let strict = Journal::open_dir_with_config(layout.root(), config.clone()).unwrap();
+    assert!(matches!(
+        strict.live(),
+        Err(SdJournalError::LimitExceeded {
+            kind: LimitKind::ObjectSizeBytes,
+            limit: 159
+        })
+    ));
+    let journal = Journal::open_dir_with_config(
+        layout.root(),
+        JournalConfig {
+            oversized_entry_policy: OversizedEntryPolicy::Skip,
+            ..config
+        },
+    )
+    .unwrap();
+    assert!(
+        journal
+            .seek_cursor(&cursor)
+            .collect_owned()
+            .unwrap()
+            .is_empty()
+    );
+    journal.live().unwrap();
+}
 
 #[test]
 fn committed_entries_cannot_have_a_zero_sequence_number() {
@@ -438,11 +539,16 @@ fn hash_table_objects_obey_the_configured_object_size_limit() {
     bytes[136..144].copy_from_slice(&(table as u64).to_le_bytes());
     fs::write(&path, bytes).unwrap();
 
-    for limit in [TABLE_SIZE as u64, OBJECT_LIMIT] {
+    for (limit, policy) in [
+        (TABLE_SIZE as u64, OversizedEntryPolicy::Error),
+        (OBJECT_LIMIT, OversizedEntryPolicy::Error),
+        (OBJECT_LIMIT, OversizedEntryPolicy::Skip),
+    ] {
         let journal = Journal::open_dir_with_config(
             layout.root(),
             JournalConfig {
                 max_object_size_bytes: limit,
+                oversized_entry_policy: policy,
                 mmap_policy: MmapPolicy::Never,
                 ..Default::default()
             },

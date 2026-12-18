@@ -2,13 +2,13 @@ use super::JournalFile;
 use crate::entry::{EntryRef, FieldRef};
 use crate::error::{LimitKind, Result, SdJournalError};
 use crate::format::{OBJECT_ENTRY, ObjectHeader, parse_entry_data_offsets_bytes};
-use crate::util::{checked_byte_len, is_ascii_field_name, read_id128, read_u64_le};
+use crate::util::{is_ascii_field_name, read_id128, read_u64_le};
 
 use super::EntryMeta;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ParsedEntryHeader {
-    items_size: usize,
+    size: u64,
     pub(crate) key: EntryMeta,
 }
 
@@ -17,14 +17,18 @@ impl JournalFile {
         Ok(self.read_entry_header(entry_offset)?.key)
     }
 
-    pub(crate) fn read_entry_ref(&self, entry_offset: u64) -> Result<EntryRef> {
+    pub(crate) fn read_entry_ref(&self, entry_offset: u64) -> Result<Option<EntryRef>> {
         self.read_parsed_entry(self.read_entry_header(entry_offset)?)
     }
 
-    pub(crate) fn read_parsed_entry(&self, parsed: ParsedEntryHeader) -> Result<EntryRef> {
+    pub(crate) fn read_parsed_entry(&self, parsed: ParsedEntryHeader) -> Result<Option<EntryRef>> {
+        self.apply_entry_policy(parsed.key.entry_offset, self.decode_entry(parsed))
+    }
+
+    fn decode_entry(&self, parsed: ParsedEntryHeader) -> Result<EntryRef> {
         let entry_offset = parsed.key.entry_offset;
-        // Header parsing already validated the complete object, including this item range.
-        let items = self.read_bytes(entry_offset + 64, parsed.items_size)?;
+        let size = self.object_len(parsed.size)?;
+        let items = self.read_bytes(entry_offset + 64, size - 64)?;
         let data_offsets = parse_entry_data_offsets_bytes(
             items.as_slice(),
             self.inner.header.is_compact(),
@@ -90,23 +94,7 @@ impl JournalFile {
                 reason: format!("ENTRY object has invalid item area size: {items_size}"),
             });
         }
-        let size = checked_byte_len(
-            LimitKind::ObjectSizeBytes,
-            self.inner.config.max_object_size_bytes,
-            oh.size,
-        )?;
-        let end = entry_offset.checked_add(oh.size).ok_or_else(|| {
-            self.metadata_error(Some(entry_offset), "ENTRY object range overflow")
-        })?;
-        if end > self.inner.used_size {
-            return Err(self.metadata_error(
-                Some(entry_offset),
-                format!(
-                    "ENTRY object extends beyond used journal data (end={end}, used_size={})",
-                    self.inner.used_size
-                ),
-            ));
-        }
+        self.validate_entry_object("ENTRY", entry_offset, oh.size)?;
 
         let read_u64 = |relative_offset, name: &str| {
             read_u64_le(base, relative_offset).ok_or_else(|| SdJournalError::Corrupt {
@@ -133,7 +121,7 @@ impl JournalFile {
         let xor_hash = read_u64(56, "xor_hash")?;
 
         Ok(ParsedEntryHeader {
-            items_size: size - 64,
+            size: oh.size,
             key: EntryMeta {
                 file_id: self.inner.header.file_id,
                 entry_offset,

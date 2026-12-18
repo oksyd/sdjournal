@@ -702,26 +702,26 @@ impl Iterator for JournalIter {
             }
 
             let source = &self.sources[source_idx];
-            let entry = match source.file.read_parsed_entry(header) {
-                Ok(e) => e,
-                Err(e) => {
-                    // A corrupt physical copy must not consume another readable copy of the
-                    // same logical entry. Only advance the failed source, and let an inclusive
-                    // checkpoint be retried when another copy remains at a candidate head.
-                    self.last_selected = None;
-                    self.candidates[source_idx] = None;
-                    self.failed_source = Some(source_idx);
-                    if self
-                        .candidates
-                        .iter()
-                        .flatten()
-                        .any(|candidate| same_entry(&candidate.key, &meta))
-                    {
-                        self.cursor_reached = cursor_was_reached;
-                        self.done = false;
-                    }
-                    return Some(Err(e));
+            let decoded = source.file.read_parsed_entry(header);
+            let Ok(Some(entry)) = decoded else {
+                // A failed or skipped copy must leave other copies of the same logical entry
+                // eligible, including at an inclusive cursor boundary.
+                self.last_selected = None;
+                self.candidates[source_idx] = None;
+                self.failed_source = Some(source_idx);
+                if self
+                    .candidates
+                    .iter()
+                    .flatten()
+                    .any(|candidate| same_entry(&candidate.key, &meta))
+                {
+                    self.cursor_reached = cursor_was_reached;
+                    self.done = false;
                 }
+                if let Err(error) = decoded {
+                    return Some(Err(error));
+                }
+                continue;
             };
             if let Err(error) = source.validate_postings(&entry) {
                 // A damaged posting can coincide with a valid match from another OR branch.
