@@ -21,7 +21,7 @@ env:
 jobs:
   checks:
     name: checks
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
 
@@ -61,7 +61,7 @@ jobs:
           tar --no-same-owner -xzf audit.tgz -C "$HOME/.cargo/bin" --strip-components=1 --wildcards '*/cargo-audit'
 
       - name: Print systemd version
-        run: systemd --version
+        run: journalctl --version
 
       - name: Run just ci
         run: just --justfile .justfile ci
@@ -71,7 +71,7 @@ jobs:
 
   features:
     name: features
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
 
@@ -120,7 +120,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
+        os: [ubuntu-24.04, ubuntu-26.04]
     env:
       CACHE_OS: ${{ matrix.os }}
       SDJOURNAL_TEST_USE_SUDO: "1"
@@ -134,7 +134,7 @@ jobs:
       - *cargo-cache
 
       - name: Print systemd version
-        run: systemd --version
+        run: journalctl --version
 
       - name: cargo test (journalctl integration)
         run: |

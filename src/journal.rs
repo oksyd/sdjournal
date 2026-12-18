@@ -484,26 +484,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn discovery_counts_overlapping_paths_once_at_the_file_limit() -> std::io::Result<()> {
+        let dir = tempdir()?;
+        let machine_dir = dir.path().join("0123456789abcdef0123456789abcdef");
+        fs::create_dir(&machine_dir)?;
+        let journal = machine_dir.join("system.journal");
+        File::create(&journal)?;
+        let config = JournalConfig {
+            max_journal_files: 1,
+            ..Default::default()
+        };
+        let discovery =
+            discover_journal_candidates(&[dir.path().to_path_buf(), machine_dir], &config)
+                .expect("overlapping roots should count the same file only once");
+        assert_eq!(discovery.candidates, [journal]);
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
-    fn discovery_deduplicates_non_utf8_paths_before_enforcing_file_limit() {
-        use std::ffi::OsString;
-        use std::os::unix::ffi::OsStringExt;
+    fn discovery_deduplicates_non_utf8_paths_before_enforcing_file_limit() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
 
-        let dir = tempdir().unwrap();
-        let machine_dir = dir.path().join("0123456789abcdef0123456789abcdef");
-        fs::create_dir(&machine_dir).unwrap();
-        for byte in [0x80, 0x81] {
-            let name = OsString::from_vec([&[byte], b".journal".as_slice()].concat());
-            File::create(machine_dir.join(name)).unwrap();
-        }
+        // Some Unix filesystems reject non-UTF-8 filenames, so keep these paths in memory.
+        let paths =
+            [b"\x80.journal", b"\x81.journal"].map(|name| PathBuf::from(OsStr::from_bytes(name)));
         let config = JournalConfig {
             max_journal_files: 2,
             ..Default::default()
         };
-        let discovery =
-            discover_journal_candidates(&[dir.path().to_path_buf(), machine_dir], &config).unwrap();
-        assert_eq!(discovery.candidates.len(), 2);
+        let mut candidates = BTreeSet::new();
+        for path in paths.iter().chain(&paths) {
+            assert!(is_journal_file(path, &config));
+            insert_journal_candidate(&mut candidates, path.clone(), &config)?;
+        }
+        assert_eq!(candidates, BTreeSet::from(paths));
+        Ok(())
     }
 
     #[test]
